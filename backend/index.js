@@ -1,11 +1,3 @@
-/**
- * PORTS TRACKER - BACKEND SERVER
- *
- * Production-ready backend server for the port tracker application.
- * Provides RESTful API endpoints for server management, port scanning,
- * and system monitoring across multiple deployment platforms.
- */
-
 require('dotenv').config({ path: __dirname + '/.env' });
 
 const express = require('express');
@@ -14,17 +6,27 @@ const session = require('express-session');
 const cookieParser = require('cookie-parser');
 const path = require('path');
 const fs = require('fs');
-const fetch = (...args) => (globalThis.fetch ? globalThis.fetch(...args) : import('node-fetch').then(m => m.default(...args)));
 const { Logger } = require('./lib/logger');
 const DockerAPIClient = require('./lib/docker-api');
 const { createCollector, detectCollector } = require('./collectors');
 const net = require('net');
 const db = require('./db');
-const https = require("https");
-const os = require("os");
-const { requireAuth, checkAuthEnabled, isAuthEnabled } = require('./middleware/auth');
+const { getConfiguredCorsOrigins, requireAllowedOrigin, requireAuth, requireAuthOrApiKey, requireDiagnosticSession, checkAuthEnabled, isAuthEnabled } = require('./middleware/auth');
+const { sanitizeDiagnosticResponses } = require('./lib/diagnostic-data');
 const authRoutes = require('./routes/auth');
+const settingsRoutes = require('./routes/settings');
+const autoxposeRoutes = require('./routes/autoxpose');
+const settingsManager = require('./lib/settings-manager');
+const { registerServerRoutes } = require('./routes/servers');
 const recoveryManager = require('./lib/recovery-manager');
+const { enrichComposeLabelsOnPorts: enrichComposeLabelsOnPortsImpl } = require('./lib/docker/compose-attribution');
+const { getDockerHostIP } = require('./lib/docker-host');
+const { buildContainerPortDetails, sanitizeDockerInspection, sanitizeInternalPortRows, sanitizeScanPayload } = require('./lib/docker/internal-ports');
+const { PingTargets, probeFetch } = require('./lib/ping-policy');
+const pingTargets = new PingTargets();
+const { requestPeer } = require('./lib/peer-http');
+const peerRequest = (server, endpoint, options = {}) => requestPeer(server, endpoint, { ...options, openKey: db.peerKeys.open });
+const { generatePortLimit, pingRequestLimit } = require('./middleware/operation-limits');
 
 const logger = new Logger("Server", { debug: process.env.DEBUG === 'true' });
 const BASE_DEBUG = process.env.DEBUG === 'true';
@@ -35,6 +37,7 @@ const RESP_TTL_PORTS = parseInt(process.env.ENDPOINT_CACHE_PORTS_TTL_MS || '3000
 const PORT_SUGGEST_MIN = parseInt(process.env.GENERATE_PORT_MIN || '30000', 10);
 const PORT_SUGGEST_MAX = parseInt(process.env.GENERATE_PORT_MAX || '60999', 10);
 const PORT_SUGGEST_BIND_HOST = process.env.GENERATE_PORT_BIND_HOST || '0.0.0.0';
+const HOST_OVERRIDE = process.env.HOST_OVERRIDE || '';
 const PORT_SUGGEST_MAX_RANDOM_ATTEMPTS = 60;
 
 if (isAuthEnabled()) {
@@ -50,7 +53,6 @@ const pingDebugStats = {
   startTime: Date.now(),
   lastSummaryTime: Date.now()
 };
-
 
 function logPingDebug(message, force = false) {
   pingDebugStats.count++;
@@ -123,99 +125,20 @@ function detectServiceType(port, owner) {
   return { name: 'Service', type: 'service', description: 'Application service' };
 }
 
-function getDockerHostIP() {
-  const platform = os.platform();
-  
-  if (platform === 'darwin' || platform === 'win32') {
-    return "host.docker.internal";
-  }
-  
-  if (isDockerDesktopEnvironment()) {
-    return "host.docker.internal";
-  }
-  
-  try {
-    if (fs.existsSync('/proc/net/route')) {
-      const routes = fs.readFileSync('/proc/net/route', 'utf8');
-      const lines = routes.split('\n');
-      for (const line of lines) {
-        const fields = line.split('\t');
-        if (fields[1] === '00000000' && fields[7] === '00000000') {
-          const gatewayHex = fields[2];
-          const gateway = [
-            parseInt(gatewayHex.substr(6, 2), 16),
-            parseInt(gatewayHex.substr(4, 2), 16),
-            parseInt(gatewayHex.substr(2, 2), 16),
-            parseInt(gatewayHex.substr(0, 2), 16)
-          ].join('.');
-          return gateway;
-        }
-      }
-    }
-  } catch (err) {
-    logger.warn('Failed to detect Docker host IP from /proc/net/route:', err.message);
-  }
-  
-  return "172.17.0.1";
-}
-
-
-function isDockerDesktopEnvironment() {
-  try {
-    if (process.env.DOCKER_DESKTOP === 'true') {
-      return true;
-    }
-    
-    if (fs.existsSync('/proc/version')) {
-      const version = fs.readFileSync('/proc/version', 'utf8');
-      if (version.includes('linuxkit') || version.includes('docker-desktop')) {
-        return true;
-      }
-    }
-    
-    if (fs.existsSync('/proc/net/route')) {
-      const routes = fs.readFileSync('/proc/net/route', 'utf8');
-      const gatewayLines = routes.split('\n').filter(line => {
-        const fields = line.split('\t');
-        return fields[1] === '00000000';
-      });
-      
-      for (const line of gatewayLines) {
-        const fields = line.split('\t');
-        const gatewayHex = fields[2];
-        const gateway = [
-          parseInt(gatewayHex.substr(6, 2), 16),
-          parseInt(gatewayHex.substr(4, 2), 16),
-          parseInt(gatewayHex.substr(2, 2), 16),
-          parseInt(gatewayHex.substr(0, 2), 16)
-        ].join('.');
-        
-        if (gateway.startsWith('192.168.65.') || gateway.startsWith('172.19.') || gateway.startsWith('172.20.')) {
-          return true;
-        }
-      }
-    }
-    
-    return false;
-  } catch (err) {
-    logger.debug("Error checking Docker Desktop environment:", { error: err.message });
-    return false;
-  }
-}
-
-
-async function testProtocol(scheme, host_ip, port, path = "/", isDebugEnabled = false) {
+async function testProtocol(scheme, host_ip, port, path = "/", isDebugEnabled = false, allowLoopback = false) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), PING_TIMEOUT);
   
-  const url = `${scheme}://${host_ip}:${port}${path}`;
+  const hostname = net.isIP(host_ip) === 6 ? `[${host_ip}]` : host_ip;
+  const url = `${scheme}://${hostname}:${port}${path}`;
   
   try {
     const startTime = Date.now();
     
     try {
-      const headResponse = await fetch(url, {
+      const headResponse = await probeFetch(url, {
         method: 'HEAD',
+        allowLoopback,
         signal: controller.signal,
         headers: {
           'User-Agent': 'PortTracker/1.0',
@@ -250,8 +173,9 @@ async function testProtocol(scheme, host_ip, port, path = "/", isDebugEnabled = 
     
     try {
       const getStartTime = Date.now();
-      const getResponse = await fetch(url, {
+      const getResponse = await probeFetch(url, {
         method: 'GET',
+        allowLoopback,
         signal: controller.signal,
         headers: {
           'User-Agent': 'PortTracker/1.0',
@@ -317,28 +241,8 @@ async function testProtocol(scheme, host_ip, port, path = "/", isDebugEnabled = 
       if (scheme === 'https') {
         try {
           const start = Date.now();
-          const permissiveStatus = await new Promise((resolve, reject) => {
-            const req = https.request(
-              {
-                hostname: host_ip,
-                port,
-                path,
-                method: 'GET',
-                rejectUnauthorized: false,
-                timeout: PING_TIMEOUT,
-              },
-              (res) => {
-                const code = res.statusCode || 200;
-                res.resume();
-                resolve({ statusCode: code });
-              }
-            );
-            req.on('error', reject);
-            req.on('timeout', () => {
-              req.destroy(new Error('timeout'));
-            });
-            req.end();
-          });
+          const fallback = await probeFetch(url, { method: 'GET', signal: controller.signal, allowLoopback, rejectUnauthorized: false });
+          const permissiveStatus = { statusCode: fallback.status };
           const duration = Date.now() - start;
           if (isDebugEnabled) {
             logPingDebug(`testProtocol HTTPS permissive GET ${url} -> ${permissiveStatus.statusCode} (${duration}ms)`);
@@ -370,17 +274,6 @@ async function testProtocol(scheme, host_ip, port, path = "/", isDebugEnabled = 
   }
 }
 
-
-/**
- * Determines the status and accessibility of a service based on its type and HTTP(S) response data.
- *
- * Evaluates the service type and the results of HTTP and HTTPS protocol checks to classify the service as accessible, listening, unreachable, or in error. Returns a status object with color coding, descriptive title, and protocol information when applicable.
- *
- * @param {Object} serviceInfo - Metadata about the service, including type, name, and description.
- * @param {Object} httpsResponse - Result of the HTTPS protocol check, including reachability and status code.
- * @param {Object} httpResponse - Result of the HTTP protocol check, including reachability and status code.
- * @return {Object} An object describing the service's status, color, title, description, and protocol if relevant.
- */
 function determineServiceStatus(serviceInfo, httpsResponse, httpResponse) {
   const serviceType = serviceInfo.type;
   
@@ -440,10 +333,11 @@ function determineServiceStatus(serviceInfo, httpsResponse, httpResponse) {
     if (statusCode === 403) {
       return {
         status: 'listening',
-        color: 'yellow',
-        title: `${serviceInfo.name} - Listening (Forbidden)`,
+        color: 'green',
+        title: `${serviceInfo.name} - Service responding (Forbidden)`,
         description: serviceInfo.description,
-        protocol: workingResponse.protocol
+        protocol: workingResponse.protocol,
+        hasWebUI: false
       };
     }
     
@@ -469,10 +363,11 @@ function determineServiceStatus(serviceInfo, httpsResponse, httpResponse) {
       } else {
         return {
           status: 'listening',
-          color: 'yellow',
-          title: `${serviceInfo.name} - Listening (no web UI)`,
+          color: 'green',
+          title: `${serviceInfo.name} - Service responding (no web UI)`,
           description: serviceInfo.description,
-          protocol: workingResponse.protocol
+          protocol: workingResponse.protocol,
+          hasWebUI: false
         };
       }
     }
@@ -514,10 +409,11 @@ function determineServiceStatus(serviceInfo, httpsResponse, httpResponse) {
     if (statusCode === 403) {
       return {
         status: 'listening',
-        color: 'yellow',
-        title: `${serviceInfo.name} - Listening (Forbidden)`,
+        color: 'green',
+        title: `${serviceInfo.name} - Service responding (Forbidden)`,
         description: serviceInfo.description,
-        protocol: workingResponse.protocol
+        protocol: workingResponse.protocol,
+        hasWebUI: false
       };
     }
     
@@ -532,18 +428,20 @@ function determineServiceStatus(serviceInfo, httpsResponse, httpResponse) {
     } else {
       return {
         status: 'listening',
-        color: 'yellow',
-        title: `${serviceInfo.name} - Service listening (not HTTP)`,
-        description: serviceInfo.description
+        color: 'green',
+        title: `${serviceInfo.name} - Service responding (not HTTP)`,
+        description: serviceInfo.description,
+        hasWebUI: false
       };
     }
   }
   
   return {
     status: 'listening',
-    color: 'yellow',
-    title: `${serviceInfo.name} - Service listening`,
-    description: serviceInfo.description
+    color: 'green',
+    title: `${serviceInfo.name} - Service responding`,
+    description: serviceInfo.description,
+    hasWebUI: false
   };
 }
 
@@ -567,12 +465,18 @@ try {
   logger.debug("Stack trace:", error.stack || "");
 }
 
+if (!settingsManager.initializeSettingsStorage()) {
+  logger.fatal("Settings storage initialization failed");
+  process.exit(1);
+}
+
 const app = express();
 
-app.use(cors({
-  origin: true,
-  credentials: true
-}));
+const corsOrigins = getConfiguredCorsOrigins();
+if (corsOrigins.length) {
+  app.use(cors({ origin: corsOrigins, credentials: true }));
+}
+app.use(requireAllowedOrigin);
 app.use(express.json());
 app.use(cookieParser());
 
@@ -604,15 +508,16 @@ if (isAuthEnabled()) {
 }
 
 app.use(checkAuthEnabled);
+app.use(['/api/ports', '/api/all-ports', '/api/services', '/api/servers/:id/scan', '/api/containers/:id/details'], sanitizeDiagnosticResponses);
 
 app.use('/api/auth', authRoutes);
+app.use('/api/settings', requireAuth, settingsRoutes);
+app.use('/api/autoxpose', requireAuth, autoxposeRoutes);
+registerServerRoutes(app, { db, logger, requireAuth, validateServerInput });
 
 const PORT = process.env.PORT || 3000;
 
-/**
- * Get all ports from the local system using the collector framework.
- */
-app.get("/api/ports", async (req, res) => {
+app.get("/api/ports", requireAuthOrApiKey, async (req, res) => {
   const debug = req.query.debug === "true";
   if (Object.prototype.hasOwnProperty.call(req.query, 'debug')) logger.setDebugEnabled(debug);
   const cacheKey = 'endpoint:ports:local';
@@ -636,7 +541,8 @@ app.get("/api/ports", async (req, res) => {
     const systemPorts = await systemCollector.getPorts();
     entries.push(...systemPorts);
 
-    const normalized = entries
+    const sanitizedEntries = sanitizeInternalPortRows(entries, logger.warn.bind(logger));
+    const normalized = sanitizedEntries
       .filter((e) => e.host_port && e.host_ip)
       .reduce((acc, entry) => {
         const key = `${entry.host_ip}:${entry.host_port}:${entry.protocol}`;
@@ -658,9 +564,10 @@ app.get("/api/ports", async (req, res) => {
       }, {});
 
     const payload = Object.values(normalized).map((e) => ({
-      ...e,
-      owner: e.owners.join(", "),
-    }));
+        ...e,
+        owner: e.owners.join(", "),
+      }));
+    pingTargets.record({ id: 'local' }, payload);
     if (!debug && process.env.DISABLE_CACHE !== 'true') {
       responseCache.set(cacheKey, payload, RESP_TTL_PORTS);
     }
@@ -676,17 +583,18 @@ app.get("/api/ports", async (req, res) => {
   }
 });
 
-/**
- * New peer-based endpoint to replace remote API connectivity.
- */
-app.get("/api/all-ports", async (req, res) => {
+app.get("/api/all-ports", requireAuthOrApiKey, async (req, res) => {
   const debug = req.query.debug === "true" || process.env.DEBUG === 'true';
   if (Object.prototype.hasOwnProperty.call(req.query, 'debug')) logger.setDebugEnabled(debug);
   
   logger.debug(`GET /api/all-ports called with debug=${debug}`);
   
   try {
-    const servers = db.prepare("SELECT * FROM servers").all();
+    const servers = db
+      .prepare(
+        "SELECT * FROM servers ORDER BY (position IS NULL) ASC, position ASC, label COLLATE NOCASE ASC"
+      )
+      .all();
 
     const results = servers.map((s) => ({
       id: s.id,
@@ -723,12 +631,17 @@ app.get("/api/all-ports", async (req, res) => {
   }
 });
 
-/**
- * Collects and returns the list of open ports on the local system using the most suitable platform-specific collector.
- * @param {Object} [options] - Optional settings for port collection.
- * @param {boolean} [options.debug] - Enables debug logging if true.
- * @return {Promise<Array>} Resolves with an array of port information objects.
- */
+app.get("/api/services", requireAuthOrApiKey, require('./routes/services').createServicesHandler({
+  getLocalPortsUsingCollectors: (...a) => getLocalPortsUsingCollectors(...a),
+  dockerApi, logger, baseDebug: BASE_DEBUG,
+}));
+const servicesRoutes = require('./routes/services');
+app.get("/api/overrides", requireAuthOrApiKey, servicesRoutes.createGetOverridesHandler({ logger }));
+app.put("/api/services/:serviceId/components/:componentId/role", requireAuth, servicesRoutes.createPutOverrideHandler({ logger }));
+app.delete("/api/services/:serviceId/components/:componentId/role", requireAuth, servicesRoutes.createDeleteOverrideHandler({ logger }));
+app.delete("/api/services/:serviceId/overrides", requireAuth, servicesRoutes.createDeleteServiceOverridesHandler({ logger }));
+app.delete("/api/overrides", requireAuth, servicesRoutes.createDeleteAllOverridesHandler({ logger }));
+
 async function getLocalPortsUsingCollectors(options = {}) {
   const currentDebug = options.debug || false;
 
@@ -738,15 +651,22 @@ async function getLocalPortsUsingCollectors(options = {}) {
     const collector = await detectCollector({ debug: currentDebug });
     logger.debug(`[getLocalPortsUsingCollectors] Detected collector: ${collector?.platform}`);
 
-    const ports = await collector.getPorts();
+    const ports = sanitizeInternalPortRows(await collector.getPorts(), logger.warn.bind(logger));
+    pingTargets.record({ id: 'local' }, ports);
     logger.debug(`[getLocalPortsUsingCollectors] Collected ${ports?.length || 0} ports.`);
-    
+
+    await enrichComposeLabelsOnPorts(ports);
+
     return ports;
   } catch (error) {
     logger.error("[getLocalPortsUsingCollectors] Primary collection attempt failed:", error.message);
     logger.debug("Stack trace:", error.stack || "");
     throw error;
   }
+}
+
+async function enrichComposeLabelsOnPorts(ports) {
+  return enrichComposeLabelsOnPortsImpl(dockerApi, ports, logger);
 }
 
 function getPortRangeForSuggestion() {
@@ -887,12 +807,37 @@ async function generateUnusedPortFromPortList(portEntries, { bindCheck = false, 
   return generateUnusedPortWithSet(usedPorts, { bindCheck, method });
 }
 
-/**
- * New endpoint to scan a server with the appropriate collector
- */
-app.get("/api/servers/:id/scan", async (req, res) => {
+app.get("/api/servers/:id/scan", requireAuthOrApiKey, async (req, res) => {
   const serverId = req.params.id;
   const currentDebug = req.query.debug === "true" || process.env.DEBUG === 'true';
+  
+  const originalIncludeUdp = process.env.INCLUDE_UDP;
+  const originalDisableCache = process.env.DISABLE_CACHE;
+  
+  if (req.query.includeUdp === 'true') {
+    process.env.INCLUDE_UDP = 'true';
+  } else if (req.query.includeUdp === 'false') {
+    process.env.INCLUDE_UDP = 'false';
+  }
+  
+  if (req.query.disableCache === 'true') {
+    process.env.DISABLE_CACHE = 'true';
+  } else if (req.query.disableCache === 'false') {
+    process.env.DISABLE_CACHE = 'false';
+  }
+  
+  const restoreEnv = () => {
+    if (originalIncludeUdp !== undefined) {
+      process.env.INCLUDE_UDP = originalIncludeUdp;
+    } else {
+      delete process.env.INCLUDE_UDP;
+    }
+    if (originalDisableCache !== undefined) {
+      process.env.DISABLE_CACHE = originalDisableCache;
+    } else {
+      delete process.env.DISABLE_CACHE;
+    }
+  };
   
   if (Object.prototype.hasOwnProperty.call(req.query, 'debug')) logger.setDebugEnabled(currentDebug);
   
@@ -920,9 +865,11 @@ app.get("/api/servers/:id/scan", async (req, res) => {
         collector = createCollector(platformType, { debug: currentDebug });
       }
 
-      const collectData = await collector.collectAll();
+      const collectData = sanitizeScanPayload(await collector.collectAll(), logger.warn.bind(logger));
 
       if (collectData.ports && Array.isArray(collectData.ports)) {
+        await enrichComposeLabelsOnPorts(collectData.ports);
+
         const enrichedPorts = collectData.ports.map((port) => {
           const internalFlag = port.internal ? 1 : 0;
           const noteEntry = db
@@ -941,7 +888,9 @@ app.get("/api/servers/:id/scan", async (req, res) => {
             ignored: !!ignoreEntry,
           };
         });
-        collectData.ports = enrichedPorts;
+        
+        const autoxposeClient = require('./lib/autoxpose-client');
+        collectData.ports = await autoxposeClient.enrichPorts(enrichedPorts);
       }
 
       if (
@@ -958,6 +907,7 @@ app.get("/api/servers/:id/scan", async (req, res) => {
           collectData.ports?.length || 0
         }, VMs: ${collectData.vms?.length || 0}`
       );
+      pingTargets.record(server, collectData.ports);
       return res.json(collectData);
     }
 
@@ -968,14 +918,8 @@ app.get("/api/servers/:id/scan", async (req, res) => {
         const peerScanUrl = new URL("/api/servers/local/scan", server.url).href;
         logger.debug(`[GET /api/servers/${serverId}/scan] Fetching from peer URL: ${peerScanUrl}`);
 
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 15000);
-        
         try {
-          const peerResponse = await fetch(peerScanUrl, { 
-            signal: controller.signal 
-          });
-          clearTimeout(timeoutId);
+          const peerResponse = await peerRequest(server, '/api/servers/local/scan');
 
           if (!peerResponse.ok) {
             let errorBody = "Peer responded with an error.";
@@ -993,12 +937,11 @@ app.get("/api/servers/:id/scan", async (req, res) => {
             });
           }
 
-          const peerScanData = await peerResponse.json();
-          
+          const peerScanData = sanitizeScanPayload(await peerResponse.json(), logger.warn.bind(logger));
+          pingTargets.record(server, peerScanData.ports);
           logger.debug(`Peer scan complete: ${server.label} (${serverId})`);
           return res.json(peerScanData);
         } catch (fetchError) {
-          clearTimeout(timeoutId);
           if (fetchError.name === 'AbortError') {
             logger.error(
               `[GET /api/servers/${serverId}/scan] Timeout after 15s communicating with peer ${server.label} at ${server.url}`
@@ -1040,20 +983,15 @@ app.get("/api/servers/:id/scan", async (req, res) => {
       .status(500)
       .json({ error: "Failed to scan server", details: error.message });
   } finally {
+    restoreEnv();
     if (Object.prototype.hasOwnProperty.call(req.query, 'debug')) logger.setDebugEnabled(BASE_DEBUG);
   }
 });
 
-/**
- * Generate an unused TCP port for the given server.
- * - For local: uses collectors to find used ports, excludes well-known/reserved, then validates with a TCP bind test.
- * - For peers: forwards the request to the peer's /api/servers/local/generate-port endpoint.
- */
-app.post("/api/servers/:id/generate-port", async (req, res) => {
+app.post("/api/servers/:id/generate-port", requireAuthOrApiKey, generatePortLimit, async (req, res) => {
   const serverId = req.params.id;
   const currentDebug = req.query.debug === "true" || process.env.DEBUG === 'true';
   if (Object.prototype.hasOwnProperty.call(req.query, 'debug')) logger.setDebugEnabled(currentDebug);
-
   try {
     const server = db.prepare("SELECT * FROM servers WHERE id = ?").get(serverId);
     if (!server) {
@@ -1069,13 +1007,8 @@ app.post("/api/servers/:id/generate-port", async (req, res) => {
     }
 
     if (server.type === "peer" && server.url) {
-      const peerUrl = new URL("/api/servers/local/generate-port", server.url).href;
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 15000);
-
       try {
-        const peerResponse = await fetch(peerUrl, { method: "POST", signal: controller.signal });
-        clearTimeout(timeoutId);
+        const peerResponse = await peerRequest(server, '/api/servers/local/generate-port', { method: 'POST' });
 
         if (peerResponse.ok) {
           const payload = await peerResponse.json();
@@ -1085,11 +1018,10 @@ app.post("/api/servers/:id/generate-port", async (req, res) => {
         if (peerResponse.status === 404 || peerResponse.status === 405 || peerResponse.status === 501) {
           logger.warn(`[generate-port] Peer ${server.label} missing generate endpoint, falling back to scan.`);
           try {
-            const scanUrl = new URL("/api/servers/local/scan", server.url).href;
-            const scanResponse = await fetch(scanUrl, { method: "GET", signal: controller.signal });
+            const scanResponse = await peerRequest(server, '/api/servers/local/scan');
 
             if (scanResponse.ok) {
-              const scanData = await scanResponse.json();
+              const scanData = sanitizeScanPayload(await scanResponse.json(), logger.warn.bind(logger));
               const suggestion = await generateUnusedPortFromPortList(scanData?.ports || [], { bindCheck: false, method: "scan-only-peer-fallback" });
               return res.json({
                 port: suggestion.port,
@@ -1111,7 +1043,6 @@ app.post("/api/servers/:id/generate-port", async (req, res) => {
           details: body || `Status ${peerResponse.status}`,
         });
       } catch (err) {
-        clearTimeout(timeoutId);
         const errMsg = err.name === "AbortError" ? "Peer request timed out" : err.message;
         logger.error(`[generate-port] Failed to reach peer ${server.label} (${server.url}): ${errMsg}`);
         return res.status(502).json({
@@ -1261,10 +1192,6 @@ function validateNoteInput(req, res, next) {
   next();
 }
 
-/**
- * Middleware that validates the presence and format of the server ID parameter in the request.
- * Responds with a 400 error if the ID is missing or not a non-empty string.
- */
 function validateServerIdParam(req, res, next) {
   const serverId = req.params.id;
   if (
@@ -1284,10 +1211,6 @@ function validateServerIdParam(req, res, next) {
   next();
 }
 
-/**
- * Middleware that validates input for custom service name operations.
- * Validates server_id, host_ip, host_port, custom_name, and container_id fields.
- */
 function validateCustomServiceNameInput(req, res, next) {
   const { server_id, host_ip, host_port, protocol, custom_name, container_id, internal } = req.body;
 
@@ -1364,10 +1287,6 @@ function validateCustomServiceNameInput(req, res, next) {
   next();
 }
 
-/**
- * Middleware that validates input for ignore operations.
- * Validates server_id, host_ip, host_port, protocol, ignored, and container_id fields.
- */
 function validateIgnoreInput(req, res, next) {
   const { server_id, host_ip, host_port, protocol, ignored, container_id, internal } = req.body;
 
@@ -1444,10 +1363,6 @@ function validateIgnoreInput(req, res, next) {
   next();
 }
 
-/**
- * Middleware that validates input for custom service name delete operations.
- * Validates server_id, host_ip, host_port, protocol, and container_id fields.
- */
 function validateCustomServiceNameDeleteInput(req, res, next) {
   const { server_id, host_ip, host_port, protocol, container_id, internal } = req.body;
 
@@ -1513,103 +1428,6 @@ function validateCustomServiceNameDeleteInput(req, res, next) {
 
   next();
 }
-
-app.get("/api/servers", requireAuth, (req, res) => {
-  logger.debug("GET /api/servers");
-  try {
-    const stmt = db.prepare(
-      "SELECT id, label, url, parentId, type, unreachable, platform_type FROM servers"
-    );
-    const servers = stmt.all();
-    logger.debug(`Returning ${servers.length} servers`);
-    res.json(servers);
-  } catch (error) {
-    logger.error("Failed to get servers:", error.message);
-    logger.debug("Stack trace:", error.stack || "");
-    res
-      .status(500)
-      .json({ error: "Failed to retrieve servers", details: error.message });
-  }
-});
-
-app.post("/api/servers", requireAuth, validateServerInput, (req, res) => {
-  const { id, label, url, parentId, type, unreachable, platform_type } =
-    req.body;
-
-  if (!id) {
-    return res.status(400).json({ error: "Field 'id' is required" });
-  }
-
-  if (type === "peer" && !unreachable && (!url || url.trim().length === 0)) {
-    return res
-      .status(400)
-      .json({
-        error: "Validation failed",
-        details: "Field 'url' is required for reachable peer servers",
-        field: "url",
-      });
-  }
-
-  const dbUnreachable = unreachable ? 1 : 0;
-
-  try {
-    const existing = db.prepare("SELECT id FROM servers WHERE id = ?").get(id);
-    if (existing) {
-      db.prepare(
-        "UPDATE servers SET label = ?, url = ?, parentId = ?, type = ?, unreachable = ?, platform_type = ? WHERE id = ?"
-      ).run(
-        label,
-        url,
-        parentId || null,
-        type,
-        dbUnreachable,
-        platform_type,
-        id
-      );
-      logger.info(`Server updated successfully. ID: ${id}, Label: "${label}"`);
-      res.status(200).json({ message: "Server updated successfully", id });
-    } else {
-      db.prepare(
-        "INSERT INTO servers (id, label, url, parentId, type, unreachable, platform_type) VALUES (?, ?, ?, ?, ?, ?, ?)"
-      ).run(
-        id,
-        label,
-        url,
-        parentId || null,
-        type,
-        dbUnreachable,
-        platform_type
-      );
-      logger.info(`Server added successfully. ID: ${id}, Label: "${label}"`);
-      res.status(201).json({ message: "Server added successfully", id });
-    }
-  } catch (error) {
-    logger.error(`Database error in POST /api/servers (ID: ${id}): ${error.message}`);
-    logger.debug("Stack trace:", error.stack || "");
-    if (error.message.includes("UNIQUE constraint failed")) {
-      return res
-        .status(409)
-        .json({ error: `Server with ID '${id}' already exists.` });
-    }
-    if (
-      error.message.toLowerCase().includes("can only bind") ||
-      error.message.toLowerCase().includes("datatype mismatch")
-    ) {
-      logger.error(
-        `Possible data binding/type issue for server ID ${id}. Payload received: ${JSON.stringify(req.body)}`
-      );
-      return res
-        .status(500)
-        .json({
-          error: "Failed to save server due to data type issue.",
-          details: error.message,
-        });
-    }
-    res
-      .status(500)
-      .json({ error: "Failed to save server", details: error.message });
-  }
-});
 
 app.delete("/api/servers/:id", requireAuth, validateServerIdParam, (req, res) => {
   const serverId = req.params.id;
@@ -1983,10 +1801,6 @@ app.delete("/api/custom-service-names", requireAuth, validateCustomServiceNameDe
 
     let deletedCount = result.changes;
 
-    /**
-     * If no rows were deleted and we have a container_id, try deleting without container_id
-     * This handles legacy records that were created before container_id support
-     */
     if (deletedCount === 0 && container_id) {
       const legacyResult = db
         .prepare("DELETE FROM custom_service_names WHERE server_id = ? AND host_ip = ? AND host_port = ? AND protocol = ? AND container_id IS NULL AND internal = ?")
@@ -2250,7 +2064,7 @@ app.post("/api/notes/batch", requireAuth, (req, res) => {
   }
 });
 
-app.get("/api/ping", async (req, res) => {
+app.get("/api/ping", requireAuthOrApiKey, pingRequestLimit, pingTargets.guard(db), async (req, res) => {
   const { host_ip, host_port, target_server_url, owner, internal, container_id, source } = req.query;
   const serverId = req.query.server_id;
   const currentDebug = req.query.debug === "true";
@@ -2276,7 +2090,6 @@ app.get("/api/ping", async (req, res) => {
         if (!row || !row.url) {
           return res.status(400).json({ error: 'server url not found for remote ping' });
         }
-        const base = row.url.replace(/\/$/, '');
         const params = new URLSearchParams();
         params.set('internal', 'true');
         params.set('container_id', container_id);
@@ -2285,10 +2098,8 @@ app.get("/api/ping", async (req, res) => {
         if (owner) params.set('owner', owner);
         if (source) params.set('source', source);
         if (currentDebug) params.set('debug', 'true');
-        const url = `${base}/api/ping?${params.toString()}`;
-        const resp = await fetch(url, { headers: { 'accept': 'application/json' } });
-        const text = await resp.text();
-        let body; try { body = JSON.parse(text); } catch { body = text; }
+        const resp = await peerRequest(req.pingServer, '/api/ping?' + params.toString());
+        const body = resp.ok ? await resp.json() : { error: 'Peer ping failed' };
         return res.status(resp.status).send(body);
       } catch (e) {
         logger.error(`[GET /api/ping] Remote proxy to ${serverId} failed:`, e.message);
@@ -2309,19 +2120,26 @@ app.get("/api/ping", async (req, res) => {
     let status = 'unknown';
     let title = 'Container status unknown';
 
+    let hasWebUI = true;
     if (state === 'running') {
       if (h === 'healthy') {
         color = 'green';
         status = 'reachable';
         title = 'Container healthy';
-      } else if (h === 'starting' || h === 'none' || h === 'unhealthy' || h === 'unknown') {
-        color = h === 'unhealthy' ? 'yellow' : 'yellow';
-        status = 'unknown';
-        title = h === 'unhealthy' ? 'Container unhealthy' : 'Container running';
-      } else {
+      } else if (h === 'unhealthy') {
         color = 'yellow';
-        status = 'unknown';
+        status = 'degraded';
+        title = 'Container unhealthy';
+      } else if (h === 'starting' || h === 'none' || h === 'unknown') {
+        color = 'green';
+        status = 'reachable';
         title = 'Container running';
+        hasWebUI = false;
+      } else {
+        color = 'green';
+        status = 'reachable';
+        title = 'Container running';
+        hasWebUI = false;
       }
     } else if (state === 'exited' || state === 'dead' || state === 'created') {
       color = 'red';
@@ -2330,14 +2148,15 @@ app.get("/api/ping", async (req, res) => {
     }
 
     return res.json({
-      reachable: color === 'green',
+      reachable: color === 'green' || color === 'yellow',
       status,
       color,
       title,
       protocol: null,
       serviceType: 'service',
       serviceName: serviceInfo.name,
-      description: 'Internal port status based on container health'
+      description: 'Internal port status based on container health',
+      hasWebUI
     });
   }
   
@@ -2381,7 +2200,7 @@ app.get("/api/ping", async (req, res) => {
       host_ip === "[::1]")
   ) {
     if (isInDocker) {
-      const dockerHostIP = getDockerHostIP();
+      const dockerHostIP = HOST_OVERRIDE || getDockerHostIP();
       pingable_host_ip = dockerHostIP;
       logPingDebug(
         `Detected Docker environment, using host IP '${dockerHostIP}' for port ${host_port}`
@@ -2400,8 +2219,8 @@ app.get("/api/ping", async (req, res) => {
     logger.debug(`Testing ${serviceInfo.name} (${serviceInfo.type}) on ${pingable_host_ip}:${portNum}`);
   }
 
-  const httpsResponse = await testProtocol("https", pingable_host_ip, portNum, "/", currentDebug);
-  const httpResponse = await testProtocol("http", pingable_host_ip, portNum, "/", currentDebug);
+  const httpsResponse = await testProtocol("https", pingable_host_ip, portNum, "/", currentDebug, req.pingServer.id === "local");
+  const httpResponse = await testProtocol("http", pingable_host_ip, portNum, "/", currentDebug, req.pingServer.id === "local");
   
   const result = determineServiceStatus(serviceInfo, httpsResponse, httpResponse);
   
@@ -2417,7 +2236,8 @@ app.get("/api/ping", async (req, res) => {
     protocol: result.protocol || null,
     serviceType: serviceInfo.type,
     serviceName: serviceInfo.name,
-    description: result.description
+    description: result.description,
+    hasWebUI: result.hasWebUI !== false
   });
   
 
@@ -2448,6 +2268,12 @@ app.get("/api/health", (req, res) => {
       database: "disconnected_or_error",
     });
   }
+});
+
+app.get("/api/config", (req, res) => {
+  res.json({
+    hostOverride: HOST_OVERRIDE || null
+  });
 });
 
 app.get('/api/changelog', (req, res) => {
@@ -2481,7 +2307,7 @@ app.get('/api/version', (req, res) => {
   }
 });
 
-app.get("/api/containers/:id/details", async (req, res) => {
+app.get("/api/containers/:id/details", requireAuthOrApiKey, requireDiagnosticSession, async (req, res) => {
   const containerId = req.params.id;
   const currentDebug = req.query.debug === 'true';
   const serverId = req.query.server_id;
@@ -2499,23 +2325,37 @@ app.get("/api/containers/:id/details", async (req, res) => {
   try {
     if (serverId && serverId !== 'local') {
       try {
-        const row = db.prepare('SELECT url FROM servers WHERE id = ?').get(serverId);
+        const row = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
         if (!row || !row.url) {
           return res.status(400).json({ error: 'server url not found for remote details' });
         }
-        const base = row.url.replace(/\/$/, '');
   const forwardable = ['raw','size','stats','export','debug'];
   const qsFlags = forwardable.filter(f => req.query[f] === 'true').map(f => `${f}=true`);
-  const url = `${base}/api/containers/${encodeURIComponent(containerId)}/details${qsFlags.length ? '?' + qsFlags.join('&') : ''}`;
-  const remoteResp = await fetch(url, { method: 'GET', headers: { 'accept': 'application/json' } });
-        const text = await remoteResp.text();
-        let body;
-        try { body = JSON.parse(text); } catch { body = text; }
+        const endpoint = `/api/containers/${encodeURIComponent(containerId)}/details${qsFlags.length ? '?' + qsFlags.join('&') : ''}`;
+        const remoteResp = await peerRequest(row, endpoint);
+        const peerPage = new URL('/', row.url);
+        peerPage.search = new URLSearchParams({ server: 'local', container: containerId }).toString();
+        if (includeRaw && [401, 403].includes(remoteResp.status)) {
+          return res.status(403).json({ code: 'RAW_DIAGNOSTICS_REQUIRE_REMOTE_LOGIN', error: 'Sign in on the remote server to view raw diagnostics.', peerUrl: peerPage.href });
+        }
+        const body = remoteResp.ok ? await remoteResp.json() : { error: 'Peer container details failed' };
+        if (remoteResp.ok && body && typeof body === 'object' && !Array.isArray(body)) {
+          body.rawDiagnostics = { available: body.rawDiagnostics?.available !== false, peerUrl: peerPage.href };
+        }
+        if (body && Array.isArray(body.ports)) {
+          body.ports = sanitizeInternalPortRows(body.ports, logger.warn.bind(logger));
+          body.exposedUnmapped = body.ports
+            .filter((port) => port && port.internal === true)
+            .map((port) => ({ port: port.container_port, protocol: port.protocol }));
+        }
+        if (body && body.raw) {
+          body.raw = sanitizeDockerInspection(body.raw, logger.warn.bind(logger));
+        }
         return res.status(remoteResp.status).send(body);
       } catch (proxyErr) {
         logger.error(`Proxy to peer ${serverId} for container ${containerId} failed:`, proxyErr.message);
         logger.debug('Stack trace:', proxyErr.stack || '');
-        return res.status(502).json({ error: 'failed to proxy remote container details' });
+        return res.status(502).json({ error: proxyErr.code === 'PEER_RESPONSE_TOO_LARGE' ? proxyErr.message : 'failed to proxy remote container details' });
       }
     }
 
@@ -2539,33 +2379,13 @@ app.get("/api/containers/:id/details", async (req, res) => {
     }
   }
 
-    const portsObj = insp.NetworkSettings?.Ports || {};
-    const portMappings = [];
-    const exposedUnmapped = [];
-    for (const [containerPort, hostBindings] of Object.entries(portsObj)) {
-      if (hostBindings && Array.isArray(hostBindings) && hostBindings.length) {
-        for (const hb of hostBindings) {
-          portMappings.push({
-            host_ip: hb.HostIp || '0.0.0.0',
-            host_port: parseInt(hb.HostPort, 10),
-            container_port: parseInt(containerPort.split('/')[0], 10),
-            protocol: containerPort.split('/')[1] || 'tcp'
-          });
-        }
-      } else {
-        const [p, proto] = containerPort.split('/');
-        const portNum = parseInt(p, 10);
-        const entry = {
-          host_ip: '0.0.0.0',
-          host_port: portNum,
-          container_port: portNum,
-          protocol: proto || 'tcp',
-          internal: true
-        };
-        portMappings.push(entry);
-        exposedUnmapped.push({ port: portNum, protocol: proto || 'tcp' });
-      }
-    }
+    const { portMappings, exposedUnmapped } = buildContainerPortDetails({
+      exposedPorts: insp.Config?.ExposedPorts || {},
+      portBindings: insp.NetworkSettings?.Ports || {},
+      configuredBindings: insp.HostConfig?.PortBindings || {},
+      containerName: (insp.Name || containerId).replace(/^\//, ''),
+      logWarn: (message) => logger.warn(message),
+    });
 
   const rawRestartPolicy = insp.HostConfig?.RestartPolicy?.Name;
   const normalizedRestartPolicy = rawRestartPolicy && rawRestartPolicy !== '' ? rawRestartPolicy : 'none';
@@ -2579,6 +2399,7 @@ app.get("/api/containers/:id/details", async (req, res) => {
   const ephemeral = normalizedRestartPolicy === 'none' && (uptimeSeconds != null) && uptimeSeconds < 300;
 
     const response = {
+      rawDiagnostics: { available: !isAuthEnabled() || !!req.session?.userId },
       id: insp.Id?.substring(0, 12) || containerId,
       name: (insp.Name || '').replace(/^\//, ''),
       image: insp.Config?.Image,
@@ -2614,7 +2435,7 @@ app.get("/api/containers/:id/details", async (req, res) => {
       exportedAt: exportJson ? new Date().toISOString() : undefined
     };
     if (includeRaw) {
-      response.raw = insp;
+      response.raw = sanitizeDockerInspection(insp, logger.warn.bind(logger));
     }
     if (exportJson) {
       res.setHeader('Content-Type', 'application/json');
@@ -2635,11 +2456,18 @@ logger.info(`Attempting to serve static files from: ${staticPath}`);
 app.use(express.static(staticPath, { fallthrough: true, index: false }));
 
 app.get("*", (req, res, _next) => {
+  if (req.path.startsWith('/api/')) {
+    return res.status(404).json({ error: 'API endpoint not found' });
+  }
   const indexPath = path.join(__dirname, "public", "index.html");
   logger.debug(`Serving frontend for path: ${req.path}`);
   res.sendFile(indexPath, (err) => {
     if (err) {
-      logger.error(`Failed to send ${indexPath} for ${req.path}: ${err.message}`);
+      if (err.code === 'ENOENT') {
+        logger.debug(`Frontend not built yet (${indexPath} not found) for ${req.path}`);
+      } else {
+        logger.error(`Failed to send ${indexPath} for ${req.path}: ${err.message}`);
+      }
       if (!res.headersSent) {
         res.status(404).json({
           error: "Frontend entry point not found",
@@ -2668,6 +2496,11 @@ logger.info(`About to call app.listen on port ${PORT}`);
 if (isAuthEnabled() && recoveryManager.isRecoveryModeEnabled()) {
   recoveryManager.generateKey();
 }
+
+const autoxposeClient = require('./lib/autoxpose-client');
+autoxposeClient.initialize().catch(err => {
+  logger.warn('Failed to initialize autoxpose client:', err.message);
+});
 
 try {
   app.listen(PORT, "0.0.0.0", () => {

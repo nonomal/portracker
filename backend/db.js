@@ -2,6 +2,8 @@ const fs = require("fs");
 const path = require("path");
 const Database = require("better-sqlite3");
 const { Logger } = require("./lib/logger");
+const { migrateServersInPlace } = require("./lib/db/servers-migrations");
+const { createPeerKeyStore } = require("./lib/peer-key-store");
 
 const logger = new Logger("Database", { debug: process.env.DEBUG === 'true' });
 
@@ -34,6 +36,10 @@ if (!tableExists) {
       platform_config TEXT,
       platform_type TEXT DEFAULT 'auto',
       unreachable INTEGER DEFAULT 0,
+      api_key TEXT,
+      api_key_created_at TEXT,
+      remote_api_key TEXT,
+      position INTEGER,
       FOREIGN KEY (parentId) REFERENCES servers(id)
     );
     
@@ -174,26 +180,7 @@ if (!tableExists) {
         'Database schema migration for "type" column completed successfully'
       );
     } else {
-      if (!columnNames.includes("platform")) {
-        logger.info("Migrating database: Adding platform column to servers table");
-        db.prepare(
-          "ALTER TABLE servers ADD COLUMN platform TEXT DEFAULT 'standard'"
-        ).run();
-      }
-      if (!columnNames.includes("platform_config")) {
-        logger.info(
-          "Migrating database: Adding platform_config column to servers table"
-        );
-        db.prepare("ALTER TABLE servers ADD COLUMN platform_config TEXT").run();
-      }
-      if (!columnNames.includes("platform_type")) {
-        logger.info(
-          "Migrating database: Adding platform_type column to servers table"
-        );
-        db.prepare(
-          "ALTER TABLE servers ADD COLUMN platform_type TEXT DEFAULT 'auto'"
-        ).run();
-      }
+      migrateServersInPlace(db, logger, columnNames);
     }
 
     const customServiceNamesTableExists = db
@@ -515,6 +502,23 @@ if (!tableExists) {
       logger.info('Schema migration: users table created successfully');
     }
 
+    const serversColumnsForApiKey = db.prepare("PRAGMA table_info(servers)").all();
+    if (!serversColumnsForApiKey.some((col) => col.name === "api_key")) {
+      logger.info('Schema migration: Adding "api_key" column to "servers" table');
+      db.prepare("ALTER TABLE servers ADD COLUMN api_key TEXT").run();
+      logger.info('Schema migration: api_key column added to servers table');
+    }
+    if (!serversColumnsForApiKey.some((col) => col.name === "api_key_created_at")) {
+      logger.info('Schema migration: Adding "api_key_created_at" column to "servers" table');
+      db.prepare("ALTER TABLE servers ADD COLUMN api_key_created_at TEXT").run();
+      logger.info('Schema migration: api_key_created_at column added to servers table');
+    }
+    if (!serversColumnsForApiKey.some((col) => col.name === "remote_api_key")) {
+      logger.info('Schema migration: Adding "remote_api_key" column to "servers" table');
+      db.prepare("ALTER TABLE servers ADD COLUMN remote_api_key TEXT").run();
+      logger.info('Schema migration: remote_api_key column added to servers table');
+    }
+
   } catch (migrationError) {
     logger.error(
       "FATAL: Database schema migration failed:",
@@ -527,11 +531,6 @@ if (!tableExists) {
 
 /**
  * Ensures that a local server record with the correct URL, type, and platform_type exists in the database.
- * 
- * If the local server entry does not exist, it is created with the specified port and default platform type. If it exists but its URL, type, or platform_type are incorrect, the entry is updated accordingly.
- * 
- * @param {number} [port=3000] - The port to use for the local server's URL.
- * @param {boolean} [appDebugEnabled=false] - Enables debug logging if set to true.
  * @returns {boolean} True if the local server entry exists or was successfully created/updated; false if an error occurred or the schema is incomplete.
  */
 function ensureLocalServer(port = 3000, appDebugEnabled = false) {
@@ -648,6 +647,9 @@ function updateLocalServerPlatformType(platformType, appDebugEnabled = false) {
   }
 }
 
+db.peerKeys = createPeerKeyStore(db, {
+  keyFile: dbPath === ":memory:" ? null : process.env.PEER_KEY_FILE || path.join(path.dirname(path.resolve(dbPath)), "peer-keys.key"),
+});
 module.exports = db;
 module.exports.ensureLocalServer = ensureLocalServer;
 module.exports.updateLocalServerPlatformType = updateLocalServerPlatformType;

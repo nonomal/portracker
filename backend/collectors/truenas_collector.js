@@ -19,9 +19,11 @@ const util = require("util");
 const execAsync = util.promisify(exec);
 const fs = require("fs");
 const { TrueNASClient } = require("../lib/truenas-rpc");
+const { createContainerQuery, mapContainers } = require("../lib/truenas-containers");
 const DockerAPIClient = require("../lib/docker-api");
 const PerformanceTracker = require("../utils/performance-tracker");
 const ProcParser = require("../lib/proc-parser");
+const { buildInternalPorts } = require("../lib/docker/internal-ports");
 
 class TrueNASCollector extends BaseCollector {
   /**
@@ -35,6 +37,7 @@ class TrueNASCollector extends BaseCollector {
     this.name = "TrueNAS Collector";
     this.client = null;
     this._clientInitPromise = null;
+    this.containerQuery = createContainerQuery();
     this._collectionInProgress = false;
     this._pendingCollectionPromise = null;
   this.procParser = new ProcParser();
@@ -95,31 +98,39 @@ class TrueNASCollector extends BaseCollector {
     }
   }
 
-  async _ensureTrueNASClient() {
-    if (this.client && this.client.connected) {
-      return this.client;
+  async _ensureTrueNASClient(signal) {
+    signal?.throwIfAborted();
+    if (!this.client) this.client = new TrueNASClient({ debug: this.debug });
+    await this.client.connect({ signal });
+    signal?.throwIfAborted();
+    return this.client;
+  }
+
+  async _collectEnhancedWithinDeadline() {
+    const configured = Number(process.env.TRUENAS_TIMEOUT_MS || 90000);
+    const timeoutMs = Number.isFinite(configured) && configured > 0 ? configured : 90000;
+    const controller = new AbortController();
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const error = new Error("TrueNAS enrichment timed out; Docker and system ports remain available");
+        controller.abort(error);
+        this.client?.close();
+        reject(error);
+      }, timeoutMs);
+    });
+    try {
+      return await Promise.race([
+        (async () => {
+          await this._ensureTrueNASClient(controller.signal);
+          controller.signal.throwIfAborted();
+          return this._collectEnhancedFeatures(controller.signal);
+        })(),
+        deadline,
+      ]);
+    } finally {
+      clearTimeout(timer);
     }
-    
-    if (this._clientInitPromise) {
-      return this._clientInitPromise;
-    }
-    
-    this._clientInitPromise = (async () => {
-      try {
-        this.client = new TrueNASClient({ debug: this.debug });
-        await this.client.connect();
-        this.log('TrueNAS client connected and ready');
-        return this.client;
-      } catch (err) {
-        this.logWarn('TrueNAS client initialization failed:', err.message);
-        this.client = null;
-        throw err;
-      } finally {
-        this._clientInitPromise = null;
-      }
-    })();
-    
-    return this._clientInitPromise;
   }
 
   /**
@@ -148,6 +159,220 @@ class TrueNASCollector extends BaseCollector {
       return names.join(', ');
     }
     return names || 'unknown';
+  }
+
+  _normalizeNameToken(value) {
+    return String(value || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  }
+
+  _findContainerByProcessName(processName, containers = []) {
+    const rawProcessName = String(processName || "").trim().toLowerCase();
+    const processToken = this._normalizeNameToken(rawProcessName);
+    if (!processToken) return null;
+
+    const genericProcessNames = new Set([
+      "unknown",
+      "system",
+      "node",
+      "python",
+      "python3",
+      "java",
+      "dotnet",
+      "dockerd",
+      "containerd",
+      "sshd",
+      "bash",
+      "sh",
+      "kworker",
+      "avahidaemon"
+    ]);
+    if (genericProcessNames.has(rawProcessName) || genericProcessNames.has(processToken)) {
+      return null;
+    }
+
+    let bestMatch = null;
+    for (const container of containers) {
+      if (!container || !container.id) continue;
+
+      const containerName = String(container.name || "");
+      const containerImage = String(container.image || "");
+      const nameToken = this._normalizeNameToken(containerName);
+      const imageToken = this._normalizeNameToken(containerImage);
+
+      if (!nameToken && !imageToken) continue;
+
+      let score = 0;
+      if (nameToken && nameToken === processToken) score += 5;
+      if (nameToken && (nameToken.includes(processToken) || processToken.includes(nameToken))) score += 3;
+      if (imageToken && (imageToken.includes(processToken) || processToken.includes(imageToken))) score += 1;
+      if (score < 3) continue;
+
+      if (!bestMatch || score > bestMatch.score) {
+        bestMatch = {
+          score,
+          id: container.id,
+          name: container.name,
+          ambiguous: false
+        };
+      } else if (score === bestMatch.score && container.id !== bestMatch.id) {
+        bestMatch.ambiguous = true;
+      }
+    }
+
+    if (!bestMatch || bestMatch.ambiguous) return null;
+    return {
+      id: bestMatch.id,
+      name: bestMatch.name
+    };
+  }
+
+  _getDockerLogicalPortKey(entry) {
+    if (!entry || entry.source !== "docker" || !entry.container_id || !entry.host_port) {
+      return null;
+    }
+    const hostPort = parseInt(entry.host_port, 10);
+    if (Number.isNaN(hostPort) || hostPort <= 0) {
+      return null;
+    }
+    const protocol = entry.protocol || "tcp";
+    const containerId = String(entry.container_id).substring(0, 12);
+    return `${containerId}:${hostPort}:${protocol}`;
+  }
+
+  _selectPreferredDockerPortEntry(existingEntry, nextEntry) {
+    if (!existingEntry) return nextEntry;
+    if (!nextEntry) return existingEntry;
+    const score = (entry) => {
+      let value = 0;
+      const hostIp = this._resolveHostIP(entry.host_ip);
+      if (hostIp === "0.0.0.0") value += 3;
+      if (hostIp === "127.0.0.1") value += 2;
+      if (!entry.internal) value += 1;
+      return value;
+    };
+    return score(nextEntry) > score(existingEntry) ? nextEntry : existingEntry;
+  }
+
+  _collapseDockerLogicalDuplicates(entries) {
+    const passthroughEntries = [];
+    const publishedDockerEntries = new Map();
+    const internalDockerEntries = new Map();
+
+    entries.forEach((rawEntry) => {
+      const entry = this.normalizePortEntry(rawEntry);
+      const logicalKey = this._getDockerLogicalPortKey(entry);
+      if (!logicalKey) {
+        passthroughEntries.push(entry);
+        return;
+      }
+      if (entry.internal) {
+        internalDockerEntries.set(
+          logicalKey,
+          this._selectPreferredDockerPortEntry(internalDockerEntries.get(logicalKey), entry)
+        );
+        return;
+      }
+      publishedDockerEntries.set(
+        logicalKey,
+        this._selectPreferredDockerPortEntry(publishedDockerEntries.get(logicalKey), entry)
+      );
+    });
+
+    const collapsedEntries = [...passthroughEntries];
+    for (const entry of publishedDockerEntries.values()) {
+      collapsedEntries.push(entry);
+    }
+    for (const [logicalKey, entry] of internalDockerEntries.entries()) {
+      if (!publishedDockerEntries.has(logicalKey)) {
+        collapsedEntries.push(entry);
+      }
+    }
+    return collapsedEntries;
+  }
+
+  _getProcessLogicalPortKey(entry) {
+    if (!entry || !entry.host_port) {
+      return null;
+    }
+    const hostPort = parseInt(entry.host_port, 10);
+    if (Number.isNaN(hostPort) || hostPort <= 0) {
+      return null;
+    }
+    const protocol = entry.protocol || "tcp";
+    const owner = String(entry.owner || "").trim().toLowerCase();
+    if (!owner || owner === "unknown") {
+      const pid =
+        entry.pid ||
+        (Array.isArray(entry.pids) && entry.pids.length > 0 ? entry.pids[0] : null);
+      if (pid) {
+        return `pid:${pid}:${hostPort}:${protocol}`;
+      }
+      if (entry.source === "system" || (entry.source === "docker" && !entry.container_id)) {
+        return `unknown:${entry.source || "system"}:${hostPort}:${protocol}`;
+      }
+      return null;
+    }
+    return `owner:${owner}:${hostPort}:${protocol}`;
+  }
+
+  _collapseProcessLogicalDuplicates(entries) {
+    const passthroughEntries = [];
+    const processEntries = new Map();
+
+    entries.forEach((rawEntry) => {
+      const entry = this.normalizePortEntry(rawEntry);
+      if (entry.source === "docker" && entry.container_id) {
+        passthroughEntries.push(entry);
+        return;
+      }
+      const logicalKey = this._getProcessLogicalPortKey(entry);
+      if (!logicalKey) {
+        passthroughEntries.push(entry);
+        return;
+      }
+      processEntries.set(
+        logicalKey,
+        this._selectPreferredDockerPortEntry(processEntries.get(logicalKey), entry)
+      );
+    });
+
+    return [...passthroughEntries, ...processEntries.values()];
+  }
+
+  _getApplicationPortMappingKey(port) {
+    const hostIp = this._resolveHostIP(port.host_ip);
+    const hostPort = parseInt(port.host_port, 10);
+    const containerPort = parseInt(port.container_port, 10);
+    const safeHostPort = Number.isNaN(hostPort) || hostPort <= 0 ? 0 : hostPort;
+    const safeContainerPort =
+      Number.isNaN(containerPort) || containerPort <= 0 ? safeHostPort : containerPort;
+    const protocol = port.protocol || "tcp";
+    const internal = port.internal ? "1" : "0";
+    return `${hostIp}:${safeHostPort}:${safeContainerPort}:${protocol}:${internal}`;
+  }
+
+  _dedupeApplicationPorts(ports = []) {
+    const dedupedPorts = new Map();
+    ports.forEach((port) => {
+      const normalizedHostIp = this._resolveHostIP(port.host_ip);
+      const hostPort = parseInt(port.host_port, 10);
+      const containerPort = parseInt(port.container_port, 10);
+      const safeHostPort = Number.isNaN(hostPort) || hostPort <= 0 ? 0 : hostPort;
+      const safeContainerPort =
+        Number.isNaN(containerPort) || containerPort <= 0 ? safeHostPort : containerPort;
+      const normalizedPort = {
+        host_ip: normalizedHostIp,
+        host_port: safeHostPort,
+        container_port: safeContainerPort,
+        protocol: port.protocol || "tcp",
+        internal: Boolean(port.internal),
+      };
+      const key = this._getApplicationPortMappingKey(normalizedPort);
+      if (!dedupedPorts.has(key)) {
+        dedupedPorts.set(key, normalizedPort);
+      }
+    });
+    return [...dedupedPorts.values()];
   }
 
   /**
@@ -485,6 +710,10 @@ class TrueNASCollector extends BaseCollector {
       for (const container of containers) {
         const containerName = this._formatContainerNames(container.Names);
         const containerId = container.ID;
+        // For swarm task containers, use the service name as the owner so host-mode
+        // published ports are attributed and grouped consistently with ingress services.
+        const { composeProject, composeService, effectiveOwner } =
+          this._extractSwarmLabels(container.Labels, containerName);
 
         const rawPorts = await this.dockerApi.docker.getContainer(container.ID).inspect();
         const portBindings = rawPorts.NetworkSettings.Ports || {};
@@ -492,9 +721,9 @@ class TrueNASCollector extends BaseCollector {
         if (container.Ports && container.Ports.length > 0) {
           for (const [containerPort, hostBindings] of Object.entries(portBindings)) {
             if (!hostBindings) continue;
-          
+
           const [port, protocol] = containerPort.split('/');
-          
+
           for (const hostBinding of hostBindings) {
             const hostIP = this._resolveHostIP(hostBinding.HostIp || '0.0.0.0');
             const hostPort = hostBinding.HostPort;
@@ -508,42 +737,33 @@ class TrueNASCollector extends BaseCollector {
 
             ports.push({
               source: "docker",
-              owner: containerName,
+              owner: effectiveOwner,
               protocol: protocol || "tcp",
               host_ip: hostIP,
               host_port: parseInt(hostPort, 10),
               target: port,
               container_id: containerId,
               vm_id: null,
-              app_id: containerId,
+              app_id: effectiveOwner,
+              compose_project: composeProject,
+              compose_service: composeService,
             });
           }
         }
         }
 
         const containerInspection = await this.dockerApi.inspectContainer(containerId);
-        const exposedPorts = containerInspection.Config.ExposedPorts || {};
-        
-        for (const [exposedPort] of Object.entries(exposedPorts)) {
-          const [port, protocol] = exposedPort.split('/');
-          const portNum = parseInt(port, 10);
-          
-          const isPublished = portBindings[exposedPort] && portBindings[exposedPort] !== null;
-          
-          if (!isNaN(portNum) && !isPublished) {
-            ports.push({
-              source: "docker",
-              owner: containerName,
-              protocol: protocol || "tcp",
-              host_ip: "0.0.0.0",
-              host_port: portNum,
-              target: `${containerId.substring(0, 12)}:${portNum}(internal)`,
-              container_id: containerId,
-              vm_id: null,
-              app_id: containerId,
-              internal: true
-            });
-          }
+        const internalPorts = buildInternalPorts({
+          exposedPorts: containerInspection.Config?.ExposedPorts || {},
+          portBindings,
+          containerId,
+          containerName: effectiveOwner,
+          composeProject,
+          composeService,
+          logWarn: this.logWarn.bind(this),
+        });
+        for (const internalPort of internalPorts) {
+          ports.push({ ...internalPort, vm_id: null });
         }
       }
       
@@ -564,8 +784,8 @@ class TrueNASCollector extends BaseCollector {
    * @returns {string} Resolved IP address
    */
   _resolveHostIP(host_ip) {
-    if (host_ip === "0.0.0.0" || host_ip === "::") {
-      return host_ip;
+    if (host_ip === "::" || host_ip === "[::]" || host_ip === "0.0.0.0") {
+      return "0.0.0.0";
     }
 
     switch (host_ip) {
@@ -641,9 +861,10 @@ class TrueNASCollector extends BaseCollector {
     const isContainerized = this._detectContainerizedEnvironment();
     this.logInfo(`Container environment detected: ${isContainerized}`);
     
-    if (this.procParser && !isContainerized) {
+    if (this.procParser) {
       try {
         this.logInfo('Attempting primary method: Enhanced /proc filesystem parsing');
+        this.logInfo('Note: With pid:host, proc-parser uses /proc/1/net/tcp to access host network namespace');
         const procWorks = await this.procParser.testProcAccess();
         
         if (procWorks) {
@@ -673,8 +894,6 @@ class TrueNASCollector extends BaseCollector {
       } catch (procErr) {
         this.logWarn('Failed to get ports via enhanced /proc parsing:', procErr.message);
       }
-    } else if (isContainerized) {
-      this.logInfo('Containerized environment detected, skipping /proc method and using network commands');
     }
     
     try {
@@ -682,8 +901,9 @@ class TrueNASCollector extends BaseCollector {
       let ssOutput = '';
       let ssMethod = 'container';
       
-      if (!isContainerized) {
+      if (isContainerized) {
         try {
+          this.logInfo('Containerized: trying nsenter to access host network namespace');
           const { stdout: nsenterOutput } = await execAsync('nsenter -t 1 -n ss -tulpn 2>/dev/null');
           if (nsenterOutput && nsenterOutput.trim().length > 100) {
             ssOutput = nsenterOutput;
@@ -691,14 +911,18 @@ class TrueNASCollector extends BaseCollector {
             this.logInfo('Successfully accessed host network namespace via nsenter');
           }
         } catch (nsenterErr) {
-          this.logInfo(`nsenter method failed: ${nsenterErr.message}, falling back to container ss`);
+          this.logWarn(`nsenter method failed: ${nsenterErr.message}, falling back to container ss`);
+          const msg = String(nsenterErr?.message || '').toLowerCase();
+          if (msg.includes('permission denied') || msg.includes('operation not permitted')) {
+            this.logWarn('Hint: nsenter requires pid: "host" and cap_add: [SYS_ADMIN] in docker-compose.yml');
+          }
         }
       }
       
       if (!ssOutput) {
         const { stdout } = await execAsync('ss -tulpn 2>/dev/null');
         ssOutput = stdout;
-        ssMethod = 'container';
+        ssMethod = isContainerized ? 'container-fallback' : 'local';
       }
       
       const ports = this._parseSSOutput(ssOutput, ssMethod);
@@ -907,24 +1131,6 @@ class TrueNASCollector extends BaseCollector {
   }
 
   /**
-   * Map VM status to standardized status
-   * @param {string} status VM status
-   * @returns {string} Standardized status
-   */
-  _mapVMStatus(status) {
-    switch (status?.toUpperCase()) {
-      case "RUNNING":
-        return "running";
-      case "STOPPED":
-        return "stopped";
-      case "PAUSED":
-        return "paused";
-      default:
-        return status?.toLowerCase() || "unknown";
-    }
-  }
-
-  /**
    * Main collection method - with clean API key separation
    * @returns {Promise<Object>} Collection results
    */
@@ -959,9 +1165,11 @@ class TrueNASCollector extends BaseCollector {
       vms: [],
       error: null,
       enhancedFeaturesEnabled: !!process.env.TRUENAS_API_KEY,
+      enhancedFeaturesStatus: { state: process.env.TRUENAS_API_KEY ? "pending" : "disabled" },
     };
 
     let containerCreationTimeMap = new Map();
+    let dockerContainers = [];
 
     try {
       this.logInfo("Starting core functionality collection (Docker + System)");
@@ -981,7 +1189,12 @@ class TrueNASCollector extends BaseCollector {
 
       perf.start("docker-containers-collection");
       try {
-      const dockerContainers = await this.cacheGetOrSet('dockerContainers', () => this._getDockerContainers(), { ttlMs: 45000 });        containerCreationTimeMap = new Map(
+        dockerContainers = await this.cacheGetOrSet(
+          "dockerContainers",
+          () => this._getDockerContainers(),
+          { ttlMs: 45000 }
+        );
+        containerCreationTimeMap = new Map(
           dockerContainers.map((c) => [c.id, c.created])
         );
 
@@ -1015,6 +1228,25 @@ class TrueNASCollector extends BaseCollector {
       try {
         perf.start("docker-ports-collection");
         const dockerPorts = await this._getDockerPorts();
+
+        // Merge Swarm service ports (ingress + host-mode published at service layer)
+        const swarmPorts = await this._getSwarmServicePorts();
+        const dockerPortsMap = new Map();
+        dockerPorts.forEach(p => {
+          const ip = this._resolveHostIP(p.host_ip);
+          const key = p.internal
+            ? `${p.container_id}:${p.host_port}:internal`
+            : `${ip}:${p.host_port}:${p.protocol || 'tcp'}`;
+          dockerPortsMap.set(key, p);
+        });
+        swarmPorts.forEach(p => {
+          const ip = this._resolveHostIP(p.host_ip);
+          const key = `${ip}:${p.host_port}:${p.protocol || 'tcp'}`;
+          if (!dockerPortsMap.has(key)) {
+            dockerPortsMap.set(key, p);
+            dockerPorts.push(p);
+          }
+        });
         perf.end("docker-ports-collection");
 
         const portsByContainer = new Map();
@@ -1035,12 +1267,18 @@ class TrueNASCollector extends BaseCollector {
 
         results.applications.forEach(app => {
           if (app.platform === "docker" && portsByContainer.has(app.id)) {
-            app.platform_data.ports = portsByContainer.get(app.id);
+            app.platform_data.ports = this._dedupeApplicationPorts(
+              portsByContainer.get(app.id)
+            );
           }
         });
 
         perf.start("system-ports-collection");
-  const systemPorts = await this.cacheGetOrSet('systemPorts', () => this._getSystemPorts(), { ttlMs: 30000 });
+        const systemPorts = await this.cacheGetOrSet(
+          "systemPorts",
+          () => this._getSystemPorts(),
+          { ttlMs: 30000 }
+        );
         perf.end("system-ports-collection");
 
         perf.start("pid-to-container-mapping");
@@ -1075,9 +1313,15 @@ class TrueNASCollector extends BaseCollector {
         }
         perf.end("pid-to-container-mapping");
 
+        const getPrimaryPid = (port) =>
+          port?.pid ||
+          (Array.isArray(port?.pids) && port.pids.length > 0
+            ? port.pids[0]
+            : null);
+
         perf.start("process-start-times-collection");
         const pids = [
-          ...new Set(systemPorts.map((p) => p.pid).filter(Boolean)),
+          ...new Set(systemPorts.map((port) => getPrimaryPid(port)).filter(Boolean)),
         ];
         const processStartTimeMap = new Map();
         if (pids.length > 0) {
@@ -1108,36 +1352,53 @@ class TrueNASCollector extends BaseCollector {
         const hostProcToContainerMap =
           await this._buildHostProcToContainerMap();
 
-  for (const port of dockerPorts) {
+        for (const port of dockerPorts) {
+          const normalizedIp = this._resolveHostIP(port.host_ip);
+
+          if (port.internal && port.container_id) {
+            const publishedKey = `${normalizedIp}:${port.host_port}:${port.protocol || 'tcp'}`;
+            const existingPort = uniquePorts.get(publishedKey);
+            if (existingPort && existingPort.container_id === port.container_id) {
+              continue;
+            }
+          }
+
           const key = port.internal
             ? `${port.container_id}:${port.host_port}:internal`
-            : `${port.host_ip}:${port.host_port}`;
+            : `${normalizedIp}:${port.host_port}:${port.protocol || 'tcp'}`;
+          port.host_ip = normalizedIp;
           port.created =
             containerCreationTimeMap.get(port.container_id) || null;
           uniquePorts.set(key, port);
         }
 
         for (const port of systemPorts) {
-          const key = `${port.host_ip}:${port.host_port}`;
+          const normalizedIp = this._resolveHostIP(port.host_ip);
+          const key = `${normalizedIp}:${port.host_port}:${port.protocol || 'tcp'}`;
+          const portPid = getPrimaryPid(port);
+          port.host_ip = normalizedIp;
           if (uniquePorts.has(key)) {
             const existingPort = uniquePorts.get(key);
-            if (!existingPort.pid) existingPort.pid = port.pid;
+            if (!existingPort.pid && portPid) {
+              existingPort.pid = portPid;
+              existingPort.pids = [portPid];
+            }
             continue;
           }
 
           let containerIdForPort = null;
           let ownerName = port.owner;
 
-          if (port.pid && pidToContainerMap.has(port.pid)) {
-            const containerInfo = pidToContainerMap.get(port.pid);
+          if (portPid && pidToContainerMap.has(portPid)) {
+            const containerInfo = pidToContainerMap.get(portPid);
             containerIdForPort = containerInfo.id;
             ownerName = containerInfo.name;
             port.source = "docker";
             this.log(
               `Re-classified port ${port.host_port} to owner ${ownerName} via PID map.`
             );
-          } else if (port.pid && hostProcToContainerMap.has(port.pid)) {
-            const containerInfo = hostProcToContainerMap.get(port.pid);
+          } else if (portPid && hostProcToContainerMap.has(portPid)) {
+            const containerInfo = hostProcToContainerMap.get(portPid);
             containerIdForPort = containerInfo.id;
             ownerName = containerInfo.name;
             port.source = "docker";
@@ -1145,6 +1406,17 @@ class TrueNASCollector extends BaseCollector {
             this.log(
               `Re-classified port ${port.host_port} to owner ${ownerName} via HOST-PROC map.`
             );
+          } else if (!containerIdForPort && ownerName && ownerName !== "unknown") {
+            const containerInfo = this._findContainerByProcessName(ownerName, dockerContainers);
+            if (containerInfo) {
+              containerIdForPort = containerInfo.id;
+              ownerName = containerInfo.name;
+              port.source = "docker";
+              port.target = `${containerInfo.id.substring(0, 12)}:${port.host_port}`;
+              this.log(
+                `Re-classified port ${port.host_port} to owner ${ownerName} via process-name match.`
+              );
+            }
           }
 
           port.owner = ownerName;
@@ -1155,16 +1427,18 @@ class TrueNASCollector extends BaseCollector {
               containerCreationTimeMap.get(containerIdForPort) || null;
           }
 
-          if (port.pid) {
-            port.created = processStartTimeMap.get(port.pid) || null;
+          if (portPid) {
+            port.pid = portPid;
+            port.pids = [portPid];
+            port.created = processStartTimeMap.get(portPid) || null;
           }
 
           uniquePorts.set(key, port);
         }
 
-  perf.start("self-container-attribution");
-  const ourPort = parseInt(process.env.PORT || "4999", 10);
-  for (const port of uniquePorts.values()) {
+        perf.start("self-container-attribution");
+        const ourPort = parseInt(process.env.PORT || "4999", 10);
+        for (const port of uniquePorts.values()) {
           if (
             port.host_port === ourPort &&
             (port.owner === "node" || port.owner === "system") &&
@@ -1203,7 +1477,7 @@ class TrueNASCollector extends BaseCollector {
 
         perf.start("port-filtering");
         const includeSystemUdp = process.env.INCLUDE_UDP === "true";
-        results.ports = Array.from(uniquePorts.values())
+        const filteredPorts = Array.from(uniquePorts.values())
           .filter((port) => {
             if (port.protocol === "tcp") {
               if (
@@ -1239,6 +1513,10 @@ class TrueNASCollector extends BaseCollector {
             return false;
           })
           .map((port) => this.normalizePortEntry(port));
+        const collapsedDockerPorts =
+          this._collapseDockerLogicalDuplicates(filteredPorts);
+        results.ports =
+          this._collapseProcessLogicalDuplicates(collapsedDockerPorts);
         perf.end("port-filtering");
         perf.end("port-reconciliation");
 
@@ -1254,22 +1532,13 @@ class TrueNASCollector extends BaseCollector {
       const apiKey = process.env.TRUENAS_API_KEY;
       if (apiKey) {
         this.logInfo("API key detected - collecting enhanced TrueNAS features");
-        this.logInfo("First collection may take longer as middleware initializes connections...");
-        
-        const enhancedFeaturesTimeout = parseInt(process.env.TRUENAS_TIMEOUT_MS || '90000', 10);
-        this.log(`Using enhanced features timeout: ${enhancedFeaturesTimeout/1000}s`);
-        
         try {
-          await this._ensureTrueNASClient();
-          
-          const timeoutPromise = new Promise((_, reject) => 
-            setTimeout(() => reject(new Error(`TrueNAS enhanced features timeout after ${enhancedFeaturesTimeout/1000} seconds - your TrueNAS middleware may be slow or unresponsive`)), enhancedFeaturesTimeout)
-          );
-          
-          const enhancedData = await Promise.race([
-            this._collectEnhancedFeatures(),
-            timeoutPromise
-          ]);
+          const enhancedData = await this._collectEnhancedWithinDeadline();
+          const failures = enhancedData.failures || [];
+          results.enhancedFeaturesStatus = {
+            state: failures.length ? "degraded" : "ready",
+            failedMethods: failures,
+          };
           
           if (enhancedData.systemInfo) {
             results.systemInfo = {
@@ -1322,29 +1591,10 @@ class TrueNASCollector extends BaseCollector {
             this.log(`Collected ${realVMs.length} TrueNAS virtual machines`);
           }
           if (enhancedData.containers && enhancedData.containers.length > 0) {
-            const lxcContainers = enhancedData.containers.map((vm) => ({
-              type: "vm",
-              id: vm.id,
-              name: vm.name,
-              status: this._mapVMStatus(vm.status),
-              vcpus: vm.cpu,
-              memory: vm.memory ? vm.memory * 1024 * 1024 : null,
-              autostart: vm.autostart,
-              platform: "truenas",
-              platform_data: {
-                container_type: "lxc",
-                aliases: vm.aliases,
-                image: vm.image,
-                os: vm.image?.os || "unknown",
-                vnc_enabled: vm.vnc_enabled,
-                storage_pool: vm.storage_pool,
-                orig_data: vm,
-              },
-            }));
-            results.vms.push(...lxcContainers);
-            this.log(`Collected ${lxcContainers.length} TrueNAS LXC containers`);
+            results.vms.push(...mapContainers(enhancedData.containers, enhancedData.containerMethod));
+            this.log(`Collected ${enhancedData.containers.length} TrueNAS LXC containers`);
           }
-          this.logInfo("Enhanced features collection completed successfully");
+          if (!failures.length) this.logInfo("Enhanced features collection completed successfully");
           
           const enhancedCollectionDuration = Date.now() - perf.operations.get("enhanced-features-collection")?.startTime || 0;
           if (enhancedCollectionDuration > 10000) {
@@ -1352,28 +1602,16 @@ class TrueNASCollector extends BaseCollector {
             this.logInfo("Consider: reducing number of apps, checking system resources (CPU/RAM/disk), or increasing TRUENAS_TIMEOUT_MS");
           }
         } catch (err) {
+          results.enhancedFeaturesStatus = {
+            state: "degraded",
+            code: err.code || "TRUENAS_UNAVAILABLE",
+            message: err.message,
+          };
           this.logWarn("TrueNAS enhanced features collection failed:", err.message);
           this.logInfo("Continuing with Docker and system port data only");
-          
-          if (err.message.includes('timeout')) {
-            this.logInfo("TrueNAS middleware timeout - your system may be slow or under load");
-            this.logInfo("Troubleshooting steps:");
-            this.logInfo("  1. Check TrueNAS system resources: CPU, RAM, disk I/O");
-            this.logInfo("  2. Restart TrueNAS middleware: systemctl restart middlewared");
-            this.logInfo("  3. Increase overall timeout: TRUENAS_TIMEOUT_MS=120000 (2 minutes)");
-            this.logInfo("  4. Or adjust specific API timeouts:");
-            this.logInfo("     - TRUENAS_SYSTEM_INFO_TIMEOUT_MS=60000 (system info)");
-            this.logInfo("     - TRUENAS_APP_QUERY_TIMEOUT_MS=45000 (apps - slow with many apps)");
-            this.logInfo("     - TRUENAS_VM_QUERY_TIMEOUT_MS=30000 (VMs)");
-            this.logInfo("     - TRUENAS_CONTAINER_QUERY_TIMEOUT_MS=30000 (containers)");
-            this.logInfo("  5. Check middleware logs: journalctl -u middlewared -n 100");
-            this.logInfo("  6. See troubleshooting guide: https://github.com/mostafa-wahied/portracker#truenas-troubleshooting");
-          }
-          
           if (this.client) {
             try {
               this.client.close();
-              this.client = null;
             } catch (closeErr) {
               this.logWarn("Error closing TrueNAS client after failure:", closeErr.message);
             }
@@ -1867,7 +2105,7 @@ class TrueNASCollector extends BaseCollector {
   /**
    * Collect enhanced features using API key
    */
-  async _collectEnhancedFeatures() {
+  async _collectEnhancedFeatures(signal) {
     const results = {
       systemInfo: null,
       apps: [],
@@ -1883,30 +2121,28 @@ class TrueNASCollector extends BaseCollector {
     const vmQueryTimeout = parseInt(process.env.TRUENAS_VM_QUERY_TIMEOUT_MS || '15000', 10);
     const containerQueryTimeout = parseInt(process.env.TRUENAS_CONTAINER_QUERY_TIMEOUT_MS || '15000', 10);
     
+    const containerQuery = this.containerQuery;
     const apiCalls = [
       {
         name: 'system.info',
         timeout: systemInfoTimeout,
-        call: () => this.client.call("system.info"),
         resultKey: 'systemInfo',
       },
       {
         name: 'app.query',
         timeout: appQueryTimeout,
-        call: () => this.client.call("app.query"),
         resultKey: 'apps',
       },
       {
         name: 'vm.query',
         timeout: vmQueryTimeout,
-        call: () => this.client.call("vm.query"),
         resultKey: 'vms',
       },
       {
-        name: 'virt.instance.query',
+        get name() { return containerQuery.method; },
         timeout: containerQueryTimeout,
-        call: () => this.client.call("virt.instance.query"),
         resultKey: 'containers',
+        run: (options) => containerQuery.run(this.client, options),
       },
     ];
     
@@ -1914,11 +2150,8 @@ class TrueNASCollector extends BaseCollector {
       const startTime = Date.now();
       
       try {
-        const timeoutPromise = new Promise((_, reject) => 
-          setTimeout(() => reject(new Error(`${apiCall.name} timeout after ${apiCall.timeout/1000}s`)), apiCall.timeout)
-        );
-        
-        const data = await Promise.race([apiCall.call(), timeoutPromise]);
+        const options = { signal, timeoutMs: apiCall.timeout };
+        const data = await (apiCall.run ? apiCall.run(options) : this.client.call(apiCall.name, [], options));
         const duration = Date.now() - startTime;
         
         this.log(`${apiCall.name} completed in ${duration}ms`);
@@ -1945,6 +2178,7 @@ class TrueNASCollector extends BaseCollector {
             results.systemInfo = result.data;
           } else {
             results[result.resultKey] = result.data || [];
+            if (result.resultKey === 'containers') results.containerMethod = result.name;
           }
         } else {
           results.failures.push(result.name);
@@ -1954,7 +2188,6 @@ class TrueNASCollector extends BaseCollector {
       }
     });
     
-    const totalCollected = (results.apps?.length || 0) + (results.vms?.length || 0) + (results.containers?.length || 0);
     const successCount = apiCalls.length - results.failures.length;
     
     if (results.failures.length === 0) {

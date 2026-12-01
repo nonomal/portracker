@@ -10,13 +10,15 @@ import {
   DropdownMenuTrigger,
   DropdownMenuItem,
 } from "@/components/ui/dropdown-menu";
-import { RefreshCw, Loader2, Search, X, Sun, Moon, Menu, SlidersHorizontal, Sparkles, LogOut, User, Timer } from "lucide-react";
+import { RefreshCw, Loader2, Search, X, Sun, Moon, Menu, SlidersHorizontal, Sparkles, LogOut, User, Timer, Settings, Key } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import Logo from "@/components/Logo";
 import { useAuth } from "@/contexts/AuthContext";
 import { RefreshProgress } from "@/components/ui/RefreshProgress";
 import { useLongPress } from "@/lib/hooks/useLongPress";
+import { AutoxposeLogoBadge } from "@/components/autoxpose/AutoxposeLogoBadge";
+import { bindingOptions } from "@/lib/port-filters";
 
 export function AppHeader({
   loading,
@@ -42,10 +44,23 @@ export function AppHeader({
   hackerMode = false,
   onDisableHackerMode,
   autoRefreshMessages = [],
+  onOpenSettings,
+  onOpenApiKey,
+  refreshInterval = 30000,
+  autoxposeStatus = null,
+  searchInputRef,
 }) {
   const auth = useAuth();
+  const selectedBinding = bindingOptions.find(option => option.value === filters.binding) || bindingOptions[0];
+  const bindingActive = selectedBinding.value !== 'all';
+  const filterMenuLabel = bindingActive ? `Search & filters: ${selectedBinding.label}` : 'Search & filters';
   const [localSearchTerm, setLocalSearchTerm] = useState(searchTerm);
   const [searching, setSearching] = useState(false);
+  const isMac = useMemo(
+    () => typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform),
+    []
+  );
+  const searchShortcutLabel = isMac ? "⌘K" : "Ctrl+K";
 
   const filterButtons = useMemo(
     () => [
@@ -113,7 +128,7 @@ export function AppHeader({
   const getInputPadding = () => {
     const hasClear = !!localSearchTerm;
     if (hasClear) return "pr-12";
-    return "pr-10";
+    return "pr-24 sm:pr-28";
   };
 
   const logoLongPressHandlers = useLongPress(
@@ -141,11 +156,14 @@ export function AppHeader({
             {...logoLongPressHandlers}
             className="flex items-center gap-3 text-xl font-bold text-slate-800 dark:text-slate-200 group cursor-pointer"
           >
-            <Logo
-              className={`h-10 w-10 text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 transition-all duration-300 ease-in-out group-hover:rotate-[30deg] ${
-                loading ? "animate-spin" : ""
-              }`}
-            />
+            <div className="relative">
+              <Logo
+                className={`h-10 w-10 text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 transition-all duration-300 ease-in-out group-hover:rotate-[30deg] ${
+                  loading ? "animate-spin" : ""
+                }`}
+              />
+              <AutoxposeLogoBadge connected={autoxposeStatus?.connected} />
+            </div>
             <span className="tracking-tighter">portracker</span>
           </button>
         </div>
@@ -156,6 +174,7 @@ export function AppHeader({
               {searchIcon}
             </div>
             <Input
+              ref={searchInputRef}
               type="text"
               placeholder="Search ports, processes..."
               className={`pl-10 ${getInputPadding()} w-full max-w-[36rem] sm:max-w-[28rem] md:max-w-[32rem] lg:max-w-[40rem] border-gray-300 dark:border-gray-700 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent`}
@@ -164,6 +183,16 @@ export function AppHeader({
             />
 
             <div className="absolute inset-y-0 right-0 flex items-center pr-3 space-x-2">
+              {!localSearchTerm && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <span className="hidden sm:inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-semibold tracking-wide text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400">
+                      {searchShortcutLabel}
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipContent>Focus search • {isMac ? "Cmd+K" : "Ctrl+K"}</TooltipContent>
+                </Tooltip>
+              )}
               {localSearchTerm && (
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -177,7 +206,7 @@ export function AppHeader({
                       <X className="h-4 w-4" />
                     </button>
                   </TooltipTrigger>
-                  <TooltipContent>Clear search</TooltipContent>
+                  <TooltipContent>Clear search • Esc</TooltipContent>
                 </Tooltip>
               )}
             </div>
@@ -190,18 +219,19 @@ export function AppHeader({
                   <Button
                     variant="ghost"
                     size="icon"
-                    className="hover:bg-gray-100 dark:hover:bg-gray-800"
-                    aria-label="Search options"
+                    className={`relative shrink-0 ${bindingActive ? "bg-blue-50 text-blue-700 hover:bg-blue-100 dark:bg-blue-950 dark:text-blue-300" : "hover:bg-gray-100 dark:hover:bg-gray-800"}`}
+                    aria-label={filterMenuLabel}
                   >
                     <SlidersHorizontal className="h-5 w-5" />
+                    {bindingActive && <span aria-hidden="true" className="absolute -right-0.5 -top-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-blue-600 text-[9px] font-semibold leading-none text-white dark:bg-blue-400 dark:text-gray-950">1</span>}
                   </Button>
                 </DropdownMenuTrigger>
               </TooltipTrigger>
-              <TooltipContent>Search options</TooltipContent>
+              <TooltipContent>{filterMenuLabel}</TooltipContent>
             </Tooltip>
             <DropdownMenuContent align="end" className="w-56" onOpenAutoFocus={e => e.preventDefault()}>
               <TooltipProvider delayDuration={500} skipDelayDuration={0}>
-                <div className="px-2 pt-1 pb-2 text-xs text-slate-500">Scope</div>
+                <div className="px-2 pt-1 pb-2 text-xs text-slate-500">Search scope</div>
                 <DropdownMenuRadioGroup value={searchScope} onValueChange={onSearchScopeChange}>
                   <Tooltip>
                     <TooltipTrigger asChild>
@@ -228,6 +258,17 @@ export function AppHeader({
                   </TooltipTrigger>
                   <TooltipContent>Highlight matching text in results</TooltipContent>
                 </Tooltip>
+                <DropdownMenuSeparator />
+                <div className="px-2 pt-1 pb-2 text-xs text-slate-500">Listening address</div>
+                <DropdownMenuRadioGroup
+                  aria-label="Listening address"
+                  value={selectedBinding.value}
+                  onValueChange={binding => onFilterChange(previous => ({ ...previous, binding }))}
+                >
+                  {bindingOptions.map(option => (
+                    <DropdownMenuRadioItem key={option.value} value={option.value}>{option.label}</DropdownMenuRadioItem>
+                  ))}
+                </DropdownMenuRadioGroup>
               </TooltipProvider>
             </DropdownMenuContent>
           </DropdownMenu>
@@ -268,7 +309,7 @@ export function AppHeader({
                 {refreshIcon}
               </Button>
             </TooltipTrigger>
-            <TooltipContent>{loading ? "Refreshing..." : "Refresh all data"}</TooltipContent>
+            <TooltipContent>{loading ? "Refreshing..." : `Refresh all data • ${isMac ? "Cmd+R" : "Ctrl+R"}`}</TooltipContent>
           </Tooltip>
 
           {onAutoRefreshToggle && (
@@ -286,7 +327,9 @@ export function AppHeader({
                 </Button>
               </TooltipTrigger>
               <TooltipContent>
-                {autoRefreshEnabled ? "Auto-refresh enabled (30s)" : "Enable auto-refresh"}
+                {autoRefreshEnabled 
+                  ? `Auto-refresh enabled (${refreshInterval >= 60000 ? `${refreshInterval / 60000}min` : `${refreshInterval / 1000}s`})` 
+                  : "Enable auto-refresh"}
               </TooltipContent>
             </Tooltip>
           )}
@@ -306,7 +349,7 @@ export function AppHeader({
                 >
                   <Sparkles className="h-5 w-5" />
                   {hasNewFeatures && (
-                    <span className="absolute " />
+                    <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-indigo-500 ring-2 ring-white dark:ring-slate-900" />
                   )}
                 </Button>
               </TooltipTrigger>
@@ -345,40 +388,59 @@ export function AppHeader({
             </Button>
           )}
 
-          {auth.authEnabled && auth.authenticated && (
-            <DropdownMenu>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <DropdownMenuTrigger asChild>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="hover:bg-gray-100 dark:hover:bg-gray-800 cursor-pointer"
-                    >
-                      <User className="h-5 w-5" />
-                    </Button>
-                  </DropdownMenuTrigger>
-                </TooltipTrigger>
-                <TooltipContent>Account</TooltipContent>
-              </Tooltip>
-              <DropdownMenuContent align="end" className="w-48">
-                <div className="px-2 py-1.5 text-sm font-medium text-slate-900 dark:text-slate-100">
-                  {auth.username}
-                </div>
-                <DropdownMenuSeparator />
-                <DropdownMenuItem onClick={auth.logout} className="text-red-600 dark:text-red-400">
-                  <LogOut className="mr-2 h-4 w-4" />
-                  Logout
+          <DropdownMenu>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="hover:bg-gray-100 dark:hover:bg-gray-800 cursor-pointer"
+                  >
+                    <User className="h-5 w-5" />
+                  </Button>
+                </DropdownMenuTrigger>
+              </TooltipTrigger>
+              <TooltipContent>{auth.authEnabled && auth.authenticated ? "Account" : "Menu"}</TooltipContent>
+            </Tooltip>
+            <DropdownMenuContent align="end" className="w-48">
+              {auth.authEnabled && auth.authenticated && (
+                <>
+                  <div className="px-2 py-1.5 text-sm font-medium text-slate-900 dark:text-slate-100">
+                    {auth.username}
+                  </div>
+                  <DropdownMenuSeparator />
+                </>
+              )}
+              {onOpenSettings && (
+                <DropdownMenuItem onClick={onOpenSettings}>
+                  <Settings className="mr-2 h-4 w-4" />
+                  Settings
                 </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          )}
+              )}
+              {auth.authEnabled && auth.authenticated && onOpenApiKey && (
+                <DropdownMenuItem onClick={onOpenApiKey}>
+                  <Key className="mr-2 h-4 w-4" />
+                  API Key
+                </DropdownMenuItem>
+              )}
+              {auth.authEnabled && auth.authenticated && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem onClick={auth.logout} className="text-red-600 dark:text-red-400">
+                    <LogOut className="mr-2 h-4 w-4" />
+                    Logout
+                  </DropdownMenuItem>
+                </>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
       </div>
 
       <RefreshProgress
         active={autoRefreshEnabled && !loading}
-        duration={30000}
+        duration={refreshInterval}
         messages={autoRefreshMessages || []}
       />
     </header>

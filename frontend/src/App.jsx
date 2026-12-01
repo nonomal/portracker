@@ -12,9 +12,8 @@ import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { AppHeader } from "./components/layout/AppHeader";
 import { ServerSection } from "./components/server/ServerSection";
-import { Sidebar } from "./components/layout/Sidebar";
+import { AppSidebarLayout } from "./components/layout/AppSidebarLayout";
 import { Label } from "@/components/ui/label";
-import { DashboardLayout } from "./components/layout/DashboardLayout";
 import { MultipleServerSkeleton } from "./components/server/MultipleServerSkeleton";
 import { WhatsNewModal } from "./components/ui/WhatsNewModal";
 import { ServiceRenameModal } from "./components/server/ServiceRenameModal";
@@ -22,46 +21,40 @@ import { BatchOperationsBar } from "./components/server/BatchOperationsBar";
 import { BatchRenameModal } from "./components/server/BatchRenameModal";
 import { BatchHideModal } from "./components/server/BatchHideModal";
 import { BatchNotesModal } from "./components/server/BatchNotesModal";
+import { SettingsModal } from "./components/settings/SettingsModal";
+import { ApiKeyModal } from "./components/settings/ApiKeyModal";
 import { LoginPage } from "./components/auth/LoginPage";
 import { ChangePasswordPage } from "./components/auth/ChangePasswordPage";
 import { BarChart3 } from "lucide-react";
 import Logger from "./lib/logger";
 import { useWhatsNew } from "./lib/hooks/useWhatsNew";
+import { useReorderServers } from "./hooks/useReorderServers";
+import { useKeyboardShortcuts } from "./lib/hooks/useKeyboardShortcuts";
+import { useSidebarLayout } from "./lib/hooks/useSidebarLayout";
+import { useKonamiHackerMode } from "./lib/hooks/useKonamiHackerMode";
 import { saveCustomServiceName, deleteCustomServiceName, getCustomServiceNames, batchCustomServiceNames } from "./lib/api/customServiceNames";
 import { batchNotes, saveNote } from "./lib/api/notes";
+import { getAutoxposeStatus, connectAutoxpose, disconnectAutoxpose, setAutoxposeDisplayMode, setAutoxposeUrlStyle, getAutoxposeServices, getAutoxposeDomain } from "./lib/api/autoxpose";
+import { AutoxposeNudge } from "./components/autoxpose";
 import { generatePortKey } from "./lib/utils/portUtils";
 import { formatUptime } from "@/lib/utils";
 import { useAuth } from "./contexts/AuthContext";
 import { buildAutoRefreshMessages } from "@/lib/autoRefreshMessages";
+import { ServiceHealthProvider } from "@/hooks/useServiceHealth";
+import { OverridesProvider } from "@/hooks/useOverrides";
+import { filterPortGroup, normalizePortFilters } from "./lib/port-filters";
 
 const keyOf = (srvId, p) => generatePortKey(srvId, p);
 
 const logger = new Logger('App');
 
-const KONAMI_SEQUENCE = [
-  "ArrowUp",
-  "ArrowUp",
-  "ArrowDown",
-  "ArrowDown",
-  "ArrowLeft",
-  "ArrowRight",
-  "ArrowLeft",
-  "ArrowRight",
-  "b",
-  "a"
-];
-
-const KONAMI_HINTS = ["↑", "Course input detected…", "gg, keyboard pilot."];
-
-
 export default function App() {
   const auth = useAuth();
   const { shouldShowButton: shouldShowWhatsNewButton, handleShow: handleShowWhatsNew, getModalProps: getWhatsNewModalProps } = useWhatsNew();
-  
   const [groups, setGroups] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
-  
+  const [hostOverride, setHostOverride] = useState(null);
   const [noteModalOpen, setNoteModalOpen] = useState(false);
   const [modalSrvId, setModalSrvId] = useState("");
   const [modalPort, setModalPort] = useState(null);
@@ -74,36 +67,34 @@ export default function App() {
   const [batchRenameModalOpen, setBatchRenameModalOpen] = useState(false);
   const [batchHideModalOpen, setBatchHideModalOpen] = useState(false);
   const [batchNotesModalOpen, setBatchNotesModalOpen] = useState(false);
-  const [batchLoading, setBatchLoading] = useState(false);
-  const [renameLoading, setRenameLoading] = useState(false);
-  const [hackerMode, setHackerMode] = useState(() => {
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [apiKeyModalOpen, setApiKeyModalOpen] = useState(false);
+  const [refreshInterval, setRefreshInterval] = useState(() => {
     try {
-      return localStorage.getItem("portracker_hacker_mode") === "true";
+      const saved = localStorage.getItem("refreshInterval");
+      return saved ? parseInt(saved, 10) : 30000;
+    } catch {
+      return 30000;
+    }
+  });
+  const [includeUdp, setIncludeUdp] = useState(() => {
+    try {
+      return localStorage.getItem("includeUdp") === "true";
     } catch {
       return false;
     }
   });
-  const [konamiHint, setKonamiHint] = useState(null);
-  const konamiProgressRef = useRef(0);
-  const konamiHintStageRef = useRef(0);
-  const konamiHintTimeoutRef = useRef(null);
+  const [disableCache, setDisableCache] = useState(() => {
+    try {
+      return localStorage.getItem("disableCache") === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [batchLoading, setBatchLoading] = useState(false);
+  const [renameLoading, setRenameLoading] = useState(false);
   const [healthToast, setHealthToast] = useState(null);
   const healthToastTimeoutRef = useRef(null);
-
-  const showKonamiHint = useCallback((stage) => {
-    const index = Math.min(stage, KONAMI_HINTS.length - 1);
-    setKonamiHint(KONAMI_HINTS[index]);
-    if (konamiHintTimeoutRef.current) {
-      clearTimeout(konamiHintTimeoutRef.current);
-    }
-    konamiHintTimeoutRef.current = setTimeout(() => setKonamiHint(null), 1200);
-  }, []);
-
-  useEffect(() => () => {
-    if (konamiHintTimeoutRef.current) {
-      clearTimeout(konamiHintTimeoutRef.current);
-    }
-  }, []);
 
   useEffect(() => () => {
     if (healthToastTimeoutRef.current) {
@@ -119,42 +110,7 @@ export default function App() {
     healthToastTimeoutRef.current = setTimeout(() => setHealthToast(null), 4000);
   }, []);
 
-  const toggleHackerMode = useCallback(() => {
-    setHackerMode(prev => {
-      const next = !prev;
-      pushHealthToast({
-        type: "info",
-        message: next
-          ? "Hacker mode activated. Use Ctrl+Shift+H to toggle."
-          : "Hacker mode disabled."
-      });
-      return next;
-    });
-    konamiHintStageRef.current = 0;
-    konamiProgressRef.current = 0;
-  }, [pushHealthToast]);
-
-  const disableHackerMode = useCallback(() => {
-    setHackerMode(prev => {
-      if (!prev) return prev;
-      pushHealthToast({
-        type: "info",
-        message: "Hacker mode disabled."
-      });
-      return false;
-    });
-    konamiHintStageRef.current = 0;
-    konamiProgressRef.current = 0;
-  }, [pushHealthToast]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem("portracker_hacker_mode", hackerMode ? "true" : "false");
-    } catch { void 0; }
-    if (typeof document !== "undefined") {
-      document.body.classList.toggle("hacker-mode", hackerMode);
-    }
-  }, [hackerMode]);
+  const { hackerMode, konamiHint, disableHackerMode } = useKonamiHackerMode({ pushHealthToast });
 
   const [actionFeedback, setActionFeedback] = useState({
     copy: null,
@@ -172,6 +128,26 @@ export default function App() {
     }
     return window.matchMedia("(prefers-color-scheme: dark)").matches;
   });
+
+  const [themePreference, setThemePreference] = useState(() => {
+    const stored = localStorage.theme;
+    if (stored === "dark" || stored === "light") return stored;
+    return "system";
+  });
+
+  const handleThemeChange = useCallback((newTheme) => {
+    setThemePreference(newTheme);
+    if (newTheme === "system") {
+      localStorage.removeItem("theme");
+      setIsDarkMode(window.matchMedia("(prefers-color-scheme: dark)").matches);
+    } else if (newTheme === "dark") {
+      localStorage.theme = "dark";
+      setIsDarkMode(true);
+    } else {
+      localStorage.theme = "light";
+      setIsDarkMode(false);
+    }
+  }, []);
 
   const [servers, setServers] = useState([]);
   const [selectedServer, setSelectedServer] = useState(
@@ -198,18 +174,9 @@ export default function App() {
   });
   const [filters, setFilters] = useState(() => {
     try {
-      const saved = localStorage.getItem("portFilters");
-      return saved
-        ? JSON.parse(saved)
-        : {
-            docker: true,
-            system: false,
-          };
+      return normalizePortFilters(JSON.parse(localStorage.getItem("portFilters")));
     } catch {
-      return {
-        docker: true,
-        system: false,
-      };
+      return normalizePortFilters();
     }
   });
 
@@ -249,6 +216,24 @@ export default function App() {
     }
   });
 
+  const [groupingMode, setGroupingMode] = useState(() => {
+    try {
+      const saved = localStorage.getItem("groupingMode");
+      return saved === "ports" ? "ports" : "services";
+    } catch {
+      return "services";
+    }
+  });
+
+  const [showIcons, setShowIcons] = useState(() => {
+    try {
+      const saved = localStorage.getItem("showIcons");
+      return saved !== "false";
+    } catch {
+      return true;
+    }
+  });
+
   const [isSidebarOpen, setSidebarOpen] = useState(false);
   const [deepLinkContainer, setDeepLinkContainer] = useState(null);
   const [deepLinkServer, setDeepLinkServer] = useState(null);
@@ -266,6 +251,113 @@ export default function App() {
     }
   });
   const [portSuggestions, setPortSuggestions] = useState({});
+
+  const [autoxposeStatus, setAutoxposeStatus] = useState({
+    enabled: false,
+    configured: false,
+    connected: false,
+    url: null
+  });
+  const [autoxposeDisplayMode, setAutoxposeDisplayModeState] = useState("url");
+  const [autoxposeUrlStyle, setAutoxposeUrlStyleState] = useState("compact");
+  const [autoxposePorts, setAutoxposePorts] = useState(null);
+
+  useEffect(() => {
+    if (auth.loading || (auth.authEnabled && !auth.authenticated)) {
+      return undefined;
+    }
+
+    let active = true;
+    getAutoxposeStatus()
+      .then((status) => {
+        if (!active) return;
+        setAutoxposeStatus(status);
+        if (status.displayMode) {
+          setAutoxposeDisplayModeState(status.displayMode);
+        }
+        if (status.urlStyle) {
+          setAutoxposeUrlStyleState(status.urlStyle);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [auth.loading, auth.authEnabled, auth.authenticated]);
+
+  useEffect(() => {
+    if (!autoxposeStatus.connected) {
+      setAutoxposePorts(null);
+      return;
+    }
+    const fetchServices = async () => {
+      try {
+        const [servicesData, domainData] = await Promise.all([
+          getAutoxposeServices(),
+          getAutoxposeDomain(),
+        ]);
+        const services = servicesData?.services || [];
+        const domain = domainData?.domain;
+        
+        if (!domain || !services.length) {
+          setAutoxposePorts(new Map());
+          return;
+        }
+        
+        const portsMap = new Map();
+        services.forEach((svc) => {
+          if (svc.port && svc.enabled && svc.exposedSubdomain) {
+            const containerIdKey = svc.sourceId ? `${svc.sourceId.substring(0, 12)}:${svc.port}` : null;
+            const hostname = `${svc.exposedSubdomain}.${domain}`;
+            const url = `https://${hostname}`;
+            
+            let sslStatus = "none";
+            if (svc.sslPending) {
+              sslStatus = "pending";
+            } else if (svc.sslError) {
+              sslStatus = "error";
+            } else if (svc.exposedSubdomain) {
+              sslStatus = "active";
+            }
+            
+            const data = { url, hostname, sslStatus };
+            if (containerIdKey) {
+              portsMap.set(containerIdKey, data);
+            }
+          }
+        });
+        setAutoxposePorts(portsMap);
+      } catch (err) {
+        logger.warn("Failed to fetch autoxpose services:", err);
+        setAutoxposePorts(null);
+      }
+    };
+    
+    fetchServices();
+  }, [autoxposeStatus.connected]);
+
+  const handleAutoxposeConnect = useCallback(async (url) => {
+    const result = await connectAutoxpose(url);
+    if (result.success) {
+      setAutoxposeStatus((prev) => ({ ...prev, connected: true, url }));
+    }
+    return result;
+  }, []);
+
+  const handleAutoxposeDisconnect = useCallback(async () => {
+    await disconnectAutoxpose();
+    setAutoxposeStatus((prev) => ({ ...prev, connected: false, url: null }));
+  }, []);
+
+  const handleAutoxposeDisplayModeChange = useCallback(async (mode) => {
+    await setAutoxposeDisplayMode(mode);
+    setAutoxposeDisplayModeState(mode);
+  }, []);
+
+  const handleAutoxposeUrlStyleChange = useCallback(async (style) => {
+    await setAutoxposeUrlStyle(style);
+    setAutoxposeUrlStyleState(style);
+  }, []);
 
   useEffect(() => {
     if (isDarkMode) {
@@ -316,6 +408,22 @@ export default function App() {
       logger.warn("Failed to save port layout setting:", error);
     }
   }, [portLayout]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("groupingMode", groupingMode);
+    } catch (error) {
+      logger.warn("Failed to save grouping mode setting:", error);
+    }
+  }, [groupingMode]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("showIcons", showIcons.toString());
+    } catch (error) {
+      logger.warn("Failed to save show icons setting:", error);
+    }
+  }, [showIcons]);
 
   useEffect(() => {
     if (selectedServer) {
@@ -448,6 +556,9 @@ export default function App() {
           ignored: !!port.ignored,
           created: port.created || null,
           internal: port.internal || false,
+          compose_project: port.compose_project || null,
+          compose_service: port.compose_service || null,
+          autoxpose: port.autoxpose || null,
         }));
 
       const uniquePorts = [];
@@ -527,21 +638,8 @@ export default function App() {
       groupMap.forEach((portsInGroup) => {
         portsInGroup.sort((a, b) => a.host_port - b.host_port);
 
-        portsInGroup.forEach((port, index) => {
-          portsWithGroupInfo.push({
-            ...port,
-            groupId:
-              port.source === "docker"
-                ? port.container_id || port.app_id || port.owner
-                : `${port.source}-${port.host_ip}-${port.host_port}-${
-                    port.owner
-                  }-${port.pid || Math.random()}`,
-            groupIndex: index,
-            groupCount: portsInGroup.length,
-            groupSiblings: portsInGroup.map(
-              (p) => `${p.host_ip}:${p.host_port}`
-            ),
-          });
+        portsInGroup.forEach((port) => {
+          portsWithGroupInfo.push(port);
         });
       });
 
@@ -553,10 +651,26 @@ export default function App() {
     []
   );
 
+  const whatsNewModalProps = getWhatsNewModalProps();
+
+  const sidebarLayout = useSidebarLayout({
+    pushHealthToast,
+    isWhatsNewOpen: whatsNewModalProps.isOpen,
+    loading,
+    groupCount: groups.length,
+    logger,
+  });
+  const { stampRefreshed, onOpenAddServer: handleOpenAddServer } = sidebarLayout;
+
   const fetchAll = useCallback(async () => {
     setLoading(true);
     setError(null);
     setPortSuggestions({});
+
+    const scanParams = new URLSearchParams();
+    if (includeUdp) scanParams.set('includeUdp', 'true');
+    if (disableCache) scanParams.set('disableCache', 'true');
+    const scanQueryString = scanParams.toString();
 
     try {
       const serversResponse = await fetch("/api/servers");
@@ -569,9 +683,8 @@ export default function App() {
         currentServers.map(async (server) => {
           if (server.id === "local") {
             try {
-              const scanResponse = await fetch(
-                `/api/servers/${server.id}/scan`
-              );
+              const scanUrl = `/api/servers/${server.id}/scan${scanQueryString ? `?${scanQueryString}` : ''}`;
+              const scanResponse = await fetch(scanUrl);
               if (scanResponse.ok) {
                 const scanData = await scanResponse.json();
                 const transformedPorts = await transformCollectorData(
@@ -581,13 +694,13 @@ export default function App() {
                 );
                 return {
                   id: server.id,
+                  type: server.type,
                   server: server.label,
                   ok: true,
                   platform: scanData.platform,
                   platformName: scanData.platformName,
                   data: transformedPorts,
                   systemInfo: scanData.systemInfo,
-                  applications: scanData.applications,
                   vms: scanData.vms,
                   parentId: server.parentId,
                   platform_type: server.platform_type || scanData.platform,
@@ -605,6 +718,7 @@ export default function App() {
                 );
                 return {
                   id: server.id,
+                  type: server.type,
                   server: server.label,
                   ok: false,
                   error: errorData.error || "Local server data unavailable",
@@ -617,6 +731,7 @@ export default function App() {
               logger.error("Error scanning local server:", error);
               return {
                 id: server.id,
+                type: server.type,
                 server: server.label,
                 ok: false,
                 error: error.message,
@@ -629,9 +744,8 @@ export default function App() {
 
           if (server.type === "peer" && server.url) {
             try {
-              const scanResponse = await fetch(
-                `/api/servers/${server.id}/scan`
-              );
+              const scanUrl = `/api/servers/${server.id}/scan${scanQueryString ? `?${scanQueryString}` : ''}`;
+              const scanResponse = await fetch(scanUrl);
               if (scanResponse.ok) {
                 const scanData = await scanResponse.json();
                 const transformedPorts = await transformCollectorData(
@@ -648,7 +762,6 @@ export default function App() {
                   platformName: scanData.platformName,
                   data: transformedPorts,
                   systemInfo: scanData.systemInfo,
-                  applications: scanData.applications,
                   vms: scanData.vms,
                   parentId: server.parentId,
                   platform_type: server.platform_type || scanData.platform,
@@ -705,6 +818,7 @@ export default function App() {
       );
 
       setGroups(enrichedServers);
+      stampRefreshed(enrichedServers);
       setTimeout(() => setLoading(false), 300);
     } catch (error) {
       logger.error("Error in fetchAll:", error);
@@ -717,6 +831,7 @@ export default function App() {
         if (fallbackResponse.ok) {
           const legacyData = await fallbackResponse.json();
           setGroups(legacyData);
+          stampRefreshed(legacyData);
           setTimeout(() => setLoading(false), 300);
           return;
         }
@@ -727,7 +842,7 @@ export default function App() {
       setError(error.toString());
       setLoading(false);
     }
-  }, [transformCollectorData]);
+  }, [transformCollectorData, includeUdp, disableCache, stampRefreshed]);
 
   const handleLogoClick = useCallback(() => {
     fetchAll();
@@ -744,6 +859,13 @@ export default function App() {
     }
     fetchAll();
   }, [fetchAll, auth.loading, auth.authEnabled, auth.authenticated]);
+
+  useEffect(() => {
+    fetch("/api/config")
+      .then(res => res.ok ? res.json() : null)
+      .then(data => { if (data?.hostOverride) setHostOverride(data.hostOverride); })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     try {
@@ -769,10 +891,10 @@ export default function App() {
     const intervalId = setInterval(() => {
       logger.debug('Auto-refresh triggered');
       fetchAll();
-    }, 30000);
+    }, refreshInterval);
 
     return () => clearInterval(intervalId);
-  }, [autoRefreshEnabled, fetchAll, auth.loading, auth.authEnabled, auth.authenticated]);
+  }, [autoRefreshEnabled, fetchAll, auth.loading, auth.authEnabled, auth.authenticated, refreshInterval]);
 
   useEffect(() => {
     if (!loading && groups.length > 0) {
@@ -804,42 +926,17 @@ export default function App() {
   } catch { void 0; }
   }, [selectedServer, deepLinkContainer]);
 
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const handleKeyDown = (event) => {
-      if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === "h") {
-        event.preventDefault();
-        toggleHackerMode();
-        return;
-      }
+  const searchInputRef = useRef(null);
 
-      if (event.key === "ArrowUp" && konamiProgressRef.current === 0) {
-        const stage = konamiHintStageRef.current;
-        if (stage < KONAMI_HINTS.length) {
-          showKonamiHint(stage);
-          konamiHintStageRef.current = stage + 1;
-        }
-      }
-
-      const normalized = event.key.length === 1 ? event.key.toLowerCase() : event.key;
-      const expected = KONAMI_SEQUENCE[konamiProgressRef.current];
-
-      if (normalized === expected) {
-        konamiProgressRef.current += 1;
-        if (konamiProgressRef.current === KONAMI_SEQUENCE.length) {
-          konamiProgressRef.current = 0;
-          toggleHackerMode();
-          return;
-        }
-        return;
-      }
-
-      konamiProgressRef.current = normalized === KONAMI_SEQUENCE[0] ? 1 : 0;
-    };
-
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [showKonamiHint, toggleHackerMode]);
+  useKeyboardShortcuts({
+    onFocusSearch: () => searchInputRef.current?.focus(),
+    onClearSearch: () => { setSearchTerm(""); },
+    onToggleSidebar: sidebarLayout.onCollapseToggle,
+    onSelectServerByIndex: (index) => {
+      if (groups[index]) handleSelectServer(groups[index].id);
+    },
+    onRefresh: fetchAll,
+  });
 
   const handleContainerOpen = useCallback((serverId, containerId) => {
     setDeepLinkContainer(containerId);
@@ -1419,6 +1516,7 @@ export default function App() {
       .catch(logger.error);
   }, []);
 
+  const handleReorder = useReorderServers({ servers, groups, setServers, setGroups });
   const addServer = useCallback(
     async (serverData, isUpdate = false) => {
       if (isUpdate) {
@@ -1439,18 +1537,23 @@ export default function App() {
         setGroups(updatedGroups);
 
         try {
+          const serverPayload = {
+            id: serverData.id,
+            label: serverData.label,
+            url: serverData.url,
+            parentId: serverData.parentId || null,
+            type: serverData.type || "peer",
+            unreachable: serverData.unreachable || false,
+            platform_type: serverData.platform_type || "unknown",
+          };
+          if (serverData.apiKey) {
+            serverPayload.apiKey = serverData.apiKey;
+          }
+          
           const response = await fetch("/api/servers", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              id: serverData.id,
-              label: serverData.label,
-              url: serverData.url,
-              parentId: serverData.parentId || null,
-              type: serverData.type || "peer",
-              unreachable: serverData.unreachable || false,
-              platform_type: serverData.platform_type || "unknown",
-            }),
+            body: JSON.stringify(serverPayload),
           });
 
           if (!response.ok) {
@@ -1490,6 +1593,7 @@ export default function App() {
               type: serverData.type || "peer",
               unreachable: serverData.unreachable || false,
               platform_type: serverData.platform_type || "unknown",
+              apiKey: serverData.apiKey || null,
             }),
           });
 
@@ -1519,7 +1623,6 @@ export default function App() {
               platformName: scanData.platformName,
               data: transformedPorts,
               systemInfo: scanData.systemInfo,
-              applications: scanData.applications,
               vms: scanData.vms,
               parentId: serverData.parentId,
               platform_type: serverData.platform_type || scanData.platform,
@@ -1664,8 +1767,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (auth.loading || (auth.authEnabled && !auth.authenticated)) {
+      return;
+    }
     fetchServers();
-  }, [fetchServers]);
+  }, [fetchServers, auth.loading, auth.authEnabled, auth.authenticated]);
 
   const selectedServerData = useMemo(() => {
     if (!selectedServer) return null;
@@ -1708,34 +1814,7 @@ export default function App() {
     return <ChangePasswordPage />;
   }
 
-  const filterPorts = (group) => {
-    if (!group.ok || !group.data) return group;
-
-    const filteredData = group.data.filter((port) => {
-      const matchesSourceFilter =
-        (port.source === "docker" && filters.docker) ||
-        (port.source === "system" && filters.system);
-
-      if (!matchesSourceFilter) return false;
-
-      if (!searchTerm) return true;
-
-      const searchLower = searchTerm.toLowerCase();
-      return (
-        port.host_port.toString().includes(searchLower) ||
-        (port.owner && port.owner.toLowerCase().includes(searchLower)) ||
-        (port.customServiceName && port.customServiceName.toLowerCase().includes(searchLower)) ||
-        (port.host_ip && port.host_ip.includes(searchLower)) ||
-        port.target?.includes?.(searchLower) ||
-        (port.note && port.note.toLowerCase().includes(searchLower))
-      );
-    });
-
-    return {
-      ...group,
-      data: filteredData,
-    };
-  };
+  const filterPorts = (group) => filterPortGroup(group, filters, searchTerm);
 
   function renderServer(server) {
     const filteredServer = filterPorts(server);
@@ -1756,20 +1835,17 @@ export default function App() {
         onRename={openRenameModal}
         onCopy={(p, portProtocol) => {
           let hostForCopy;
-          if (server.id === "local" &&
-              (p.host_ip === "0.0.0.0" ||
-               p.host_ip === "127.0.0.1" ||
-               p.host_ip === "[::]" ||
-               p.host_ip === "[::1]")) {
-            hostForCopy = window.location.hostname;
+          if (p.host_ip === "127.0.0.1" || p.host_ip === "[::1]") {
+            hostForCopy = p.host_ip === "[::1]" ? "[::1]" : "127.0.0.1";
+          }
+          else if (server.id === "local" &&
+              (p.host_ip === "0.0.0.0" || p.host_ip === "[::]")) {
+            hostForCopy = hostOverride || window.location.hostname;
           }
           else if (
             server.id !== "local" &&
             server.url &&
-            (p.host_ip === "0.0.0.0" ||
-             p.host_ip === "127.0.0.1" ||
-             p.host_ip === "[::]" ||
-             p.host_ip === "[::1]")
+            (p.host_ip === "0.0.0.0" || p.host_ip === "[::]")
           ) {
             try {
               hostForCopy = new URL(server.url).hostname;
@@ -1809,6 +1885,7 @@ export default function App() {
           }
         }}
         serverUrl={server.url}
+        hostOverride={hostOverride}
         platformName={server.platformName}
         systemInfo={server.systemInfo}
         vms={server.vms}
@@ -1817,6 +1894,10 @@ export default function App() {
         onInfoCardLayoutChange={setInfoCardLayout}
         portLayout={portLayout}
         onPortLayoutChange={setPortLayout}
+        groupingMode={groupingMode}
+        onGroupingModeChange={setGroupingMode}
+        showIcons={showIcons}
+        onShowIconsChange={setShowIcons}
         isExpanded={!!expandedServers[server.id]}
         onToggleExpanded={() => toggleServerExpanded(server.id)}
         openAccordionItems={openAccordions[server.id] ?? ["system-info", "vms"]}
@@ -1831,6 +1912,9 @@ export default function App() {
         onSelectAllPorts={(ports) => selectAllPortsForServer(server.id, ports)}
         portSuggestion={portSuggestions[server.id]}
         onGeneratePort={generatePortForServer}
+        autoxposeDisplayMode={autoxposeDisplayMode}
+        autoxposeUrlStyle={autoxposeUrlStyle}
+        autoxposePorts={autoxposePorts}
       />
     );
   }
@@ -1860,6 +1944,8 @@ export default function App() {
 
   return (
     <TooltipProvider>
+      <OverridesProvider>
+      <ServiceHealthProvider>
       {konamiHint && (
         <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg shadow-lg border backdrop-blur-sm pointer-events-none animate-in fade-in-0 slide-in-from-top-2 duration-200 bg-white/95 dark:bg-slate-800/95 border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100">
           <div className="flex items-center gap-2">
@@ -1868,6 +1954,11 @@ export default function App() {
           </div>
         </div>
       )}
+      <AutoxposeNudge
+        servers={groups}
+        autoxposeConnected={autoxposeStatus?.connected}
+        onOpenSettings={() => setSettingsModalOpen(true)}
+      />
       {healthToast && (
         <div
           className={`fixed top-20 right-6 z-50 px-4 py-2.5 rounded-lg shadow-lg border backdrop-blur-sm animate-in fade-in-0 slide-in-from-top-2 duration-200 ${
@@ -1913,20 +2004,25 @@ export default function App() {
           hackerMode={hackerMode}
           onDisableHackerMode={disableHackerMode}
           autoRefreshMessages={autoRefreshMessages}
+          onOpenSettings={() => setSettingsModalOpen(true)}
+          onOpenApiKey={() => setApiKeyModalOpen(true)}
+          refreshInterval={refreshInterval}
+          autoxposeStatus={autoxposeStatus}
+          searchInputRef={searchInputRef}
         />
-        <DashboardLayout
+        <AppSidebarLayout
           isSidebarOpen={isSidebarOpen}
           onCloseSidebar={() => setSidebarOpen(false)}
-          sidebar={
-            <Sidebar
-              servers={groups}
-              selectedId={selectedServer}
-              onSelect={handleSelectServer}
-              onAdd={addServer}
-              onDelete={deleteServer}
-              loading={loading}
-            />
-          }
+          servers={groups}
+          selectedId={selectedServer}
+          onSelect={handleSelectServer}
+          addServer={addServer}
+          deleteServer={deleteServer}
+          onReorder={handleReorder}
+          loading={loading}
+          hostOverride={hostOverride}
+          sidebarLayout={sidebarLayout}
+          onOpenAddServer={handleOpenAddServer}
         >
           <main className="flex-1 overflow-auto">
             <div className="p-6">
@@ -1974,7 +2070,7 @@ export default function App() {
               )}
             </div>
           </main>
-        </DashboardLayout>
+        </AppSidebarLayout>
       </div>
 
       <Dialog open={noteModalOpen} onOpenChange={setNoteModalOpen}>
@@ -2007,7 +2103,8 @@ export default function App() {
       </Dialog>
 
       <WhatsNewModal
-        {...getWhatsNewModalProps()}
+        {...whatsNewModalProps}
+        onOpenSettings={() => setSettingsModalOpen(true)}
       />
 
       <ServiceRenameModal
@@ -2043,6 +2140,42 @@ export default function App() {
         selectedPorts={selectedPorts}
         onSave={handleBatchNotesSave}
         loading={batchLoading}
+      />
+
+      <SettingsModal
+        isOpen={settingsModalOpen}
+        onClose={() => setSettingsModalOpen(false)}
+        theme={themePreference}
+        onThemeChange={handleThemeChange}
+        showIcons={showIcons}
+        onShowIconsChange={setShowIcons}
+        refreshInterval={refreshInterval}
+        onRefreshIntervalChange={(val) => {
+          setRefreshInterval(val);
+          localStorage.setItem("refreshInterval", val.toString());
+        }}
+        includeUdp={includeUdp}
+        onIncludeUdpChange={(val) => {
+          setIncludeUdp(val);
+          localStorage.setItem("includeUdp", val.toString());
+        }}
+        disableCache={disableCache}
+        onDisableCacheChange={(val) => {
+          setDisableCache(val);
+          localStorage.setItem("disableCache", val.toString());
+        }}
+        autoxposeStatus={autoxposeStatus}
+        autoxposeDisplayMode={autoxposeDisplayMode}
+        autoxposeUrlStyle={autoxposeUrlStyle}
+        onAutoxposeConnect={handleAutoxposeConnect}
+        onAutoxposeDisconnect={handleAutoxposeDisconnect}
+        onAutoxposeDisplayModeChange={handleAutoxposeDisplayModeChange}
+        onAutoxposeUrlStyleChange={handleAutoxposeUrlStyleChange}
+      />
+
+      <ApiKeyModal
+        isOpen={apiKeyModalOpen}
+        onClose={() => setApiKeyModalOpen(false)}
       />
 
       <BatchOperationsBar
@@ -2101,6 +2234,8 @@ export default function App() {
         })()}
         loading={false}
       />
+      </ServiceHealthProvider>
+      </OverridesProvider>
     </TooltipProvider>
   );
 
@@ -2136,6 +2271,4 @@ export default function App() {
     }
   }
 }
-
-
 

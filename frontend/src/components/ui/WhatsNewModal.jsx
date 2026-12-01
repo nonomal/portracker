@@ -1,9 +1,72 @@
 import React from 'react';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from './dialog';
 import { Button } from './button';
-import { Globe, Database, Sparkles, Shield, Layout, Server, HardDrive, Wrench, Package, Bandage } from 'lucide-react';
+import { Globe, Database, Sparkles, Shield, Layout, Server, HardDrive, Wrench, Package, Bandage, Star } from 'lucide-react';
 import { getFeatureIcon } from '../../lib/feature-icons';
 import { cn } from '@/lib/utils';
+
+const AUTOXPOSE_REPO = 'https://github.com/mostafa-wahied/autoxpose';
+
+const linkifyAutoxpose = (text) => {
+  if (!text.toLowerCase().includes('autoxpose')) return text;
+  
+  const parts = text.split(/(autoxpose)/i);
+  return parts.map((part, i) => 
+    part.toLowerCase() === 'autoxpose' ? (
+      <a 
+        key={i}
+        href={AUTOXPOSE_REPO}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="underline hover:text-indigo-600 dark:hover:text-indigo-400"
+      >
+        autoxpose
+      </a>
+    ) : part
+  );
+};
+
+const hasAutoxpose = (item) => {
+  return item.title?.toLowerCase().includes('autoxpose') || 
+         item.description?.toLowerCase().includes('autoxpose');
+};
+
+const HighlightsSection = ({ highlights, onOpenSettings, onClose }) => {
+  if (!highlights?.length) return null;
+  
+  return (
+    <div className="mb-6 p-4 rounded-lg bg-gradient-to-br from-indigo-50 to-purple-50 dark:from-indigo-900/20 dark:to-purple-900/20 border border-indigo-200 dark:border-indigo-800">
+      <div className="flex items-center gap-2 mb-3">
+        <Star className="h-5 w-5 text-amber-500 fill-amber-500" />
+        <h3 className="font-bold text-slate-900 dark:text-slate-100">Highlights</h3>
+      </div>
+      <ul className="space-y-2">
+        {highlights.map((item, index) => (
+          <li key={index} className="flex items-start gap-2">
+            <span className="text-indigo-600 dark:text-indigo-400 mt-0.5">•</span>
+            <div>
+              <span className="font-semibold text-slate-900 dark:text-slate-100">{linkifyAutoxpose(item.title)}</span>
+              {item.description && (
+                <span className="text-slate-600 dark:text-slate-400"> - {linkifyAutoxpose(item.description)}</span>
+              )}
+              {hasAutoxpose(item) && (
+                <button
+                  onClick={() => {
+                    onClose?.();
+                    onOpenSettings?.();
+                  }}
+                  className="ml-2 inline-flex items-center px-2 py-0.5 text-xs font-medium rounded-full bg-indigo-100 dark:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-200 dark:hover:bg-indigo-800/50 transition-colors cursor-pointer border-none"
+                >
+                  Set up →
+                </button>
+              )}
+            </div>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+};
 
 const FeatureCard = ({ feature, index }) => {
   const IconComponent = getFeatureIcon(feature);
@@ -28,9 +91,11 @@ const FeatureCard = ({ feature, index }) => {
           <h4 className="font-semibold text-slate-900 dark:text-slate-100 text-sm leading-tight mb-1 transition-colors">
             {feature.title}
           </h4>
-          <p className="text-slate-600 dark:text-slate-400 text-sm leading-relaxed">
-            {feature.description}
-          </p>
+          {feature.description && (
+            <p className="text-slate-600 dark:text-slate-400 text-sm leading-relaxed">
+              {feature.description}
+            </p>
+          )}
           {hasDetails && (
             <ul className="mt-2 ml-3 space-y-1.5">
               {feature.details.map((detail, i) => (
@@ -79,7 +144,7 @@ const VersionBadge = ({ version }) => (
   </div>
 );
 
-const VersionSection = ({ versionData, index }) => (
+const VersionSection = ({ versionData, index, onOpenSettings, onClose }) => (
   <div 
     className={cn(
       "space-y-4 p-4 rounded-lg border bg-gradient-to-br transition-all duration-500",
@@ -95,6 +160,8 @@ const VersionSection = ({ versionData, index }) => (
         Version {versionData.version}
       </h2>
     </div>
+
+    <HighlightsSection highlights={versionData.changes.highlights} onOpenSettings={onOpenSettings} onClose={onClose} />
 
     <div className="space-y-4">
       {versionData.changes.security?.length > 0 && (
@@ -172,8 +239,10 @@ const VersionSection = ({ versionData, index }) => (
   </div>
 );
 
-const FlatChangesDisplay = ({ changes }) => (
+const FlatChangesDisplay = ({ changes, onOpenSettings, onClose }) => (
   <>
+    <HighlightsSection highlights={changes.highlights} onOpenSettings={onOpenSettings} onClose={onClose} />
+
     {changes.security?.length > 0 && (
       <CategorySection
         title="Security & Access Control"
@@ -248,7 +317,7 @@ const FlatChangesDisplay = ({ changes }) => (
   </>
 );
 
-export function WhatsNewModal({ isOpen, onClose, onDismiss, version, changes, groupedChanges }) {
+export function WhatsNewModal({ isOpen, onClose, onDismiss, version, changes, groupedChanges, onOpenSettings }) {
   const hasGroupedData = groupedChanges?.length > 0;
 
   return (
@@ -261,10 +330,10 @@ export function WhatsNewModal({ isOpen, onClose, onDismiss, version, changes, gr
             </div>
             <div>
               <DialogTitle className="text-xl font-bold text-slate-900 dark:text-slate-100">
-                What's New in portracker {version}
+                What&apos;s New in portracker {version}
               </DialogTitle>
               <DialogDescription className="text-slate-600 dark:text-slate-400 mt-1">
-                Discover the latest features and improvements
+                A quick look at the changes you&apos;ll actually notice.
               </DialogDescription>
             </div>
           </div>
@@ -274,10 +343,10 @@ export function WhatsNewModal({ isOpen, onClose, onDismiss, version, changes, gr
           <div className="space-y-6">
             {hasGroupedData ? (
               groupedChanges.map((versionData, index) => (
-                <VersionSection key={versionData.version} versionData={versionData} index={index} />
+                <VersionSection key={versionData.version} versionData={versionData} index={index} onOpenSettings={onOpenSettings} onClose={onClose} />
               ))
             ) : (
-              <FlatChangesDisplay changes={changes} />
+              <FlatChangesDisplay changes={changes} onOpenSettings={onOpenSettings} onClose={onClose} />
             )}
           </div>
         </div>
@@ -293,14 +362,14 @@ export function WhatsNewModal({ isOpen, onClose, onDismiss, version, changes, gr
             }}
             className="text-slate-600 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
           >
-            Don't show again
+            Don&apos;t show again
           </Button>
           
           <Button
             onClick={onClose}
             className="min-w-[120px] bg-indigo-600 hover:bg-indigo-700 text-white dark:bg-indigo-500 dark:hover:bg-indigo-600 transition-colors duration-200"
           >
-            Get Started
+            Back to dashboard
           </Button>
         </div>
       </DialogContent>

@@ -15,7 +15,10 @@
 </p>
 
 <p align="center">
-  <img src="https://i.postimg.cc/vHcsH0TY/main-light.png" alt="portracker Dashboard Screenshot" style="width: 95%;" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="screenshots/main-light-v1.3.png" />
+    <img src="screenshots/main-dark-v1.3.png" alt="portracker Dashboard Screenshot" width="95%" />
+  </picture>
 </p>
 
 By auto-discovering services on your systems, portracker provides a live, accurate map of your network. It helps eliminate manual tracking in spreadsheets and prevents deployment failures caused by port conflicts.
@@ -39,6 +42,13 @@ By auto-discovering services on your systems, portracker provides a live, accura
 
 Deployment is designed to be simple using Docker.
 
+**Docker Desktop on macOS and Windows:** Docker containers run inside a Linux VM.
+portracker can discover Docker container metadata and ports visible in that Linux
+environment, but its Linux namespace tools cannot enumerate native macOS or Windows
+process listeners, such as a Node server started directly on the desktop host.
+`pid: host`, `SYS_ADMIN`, and `INCLUDE_UDP` do not remove that boundary. This
+limitation is not specific to IPv6. See [Docker Desktop networking](https://docs.docker.com/desktop/features/networking/).
+
 ### Quick Get Started
 
 **Using Docker Compose:**
@@ -55,7 +65,7 @@ services:
     # Required permissions for system ports service namespace access
     cap_add:
       - SYS_PTRACE     # Linux hosts: read other PIDs' /proc entries
-      - SYS_ADMIN      # Docker Desktop: allow namespace access for host ports (required for MacOS)
+      - SYS_ADMIN      # Linux namespace access, including the Docker Desktop VM
     security_opt:
       - apparmor:unconfined # Required for system ports
     volumes:
@@ -138,11 +148,13 @@ services:
 **Using Docker Run:**
 
 ```sh
+docker network create portracker-network
+
 # Start the Docker proxy
 docker run -d \
   --name portracker-docker-proxy \
   --restart unless-stopped \
-  -p 2375:2375 \
+  --network portracker-network \
   -v /var/run/docker.sock:/var/run/docker.sock:ro \
   -e CONTAINERS=1 \
   -e IMAGES=1 \
@@ -155,15 +167,57 @@ docker run -d \
 docker run -d \
   --name portracker \
   --restart unless-stopped \
+  --network portracker-network \
   --pid host \
   --cap-add SYS_PTRACE \
   --cap-add SYS_ADMIN \
   --security-opt apparmor=unconfined \
   -p 4999:4999 \
   -v ./portracker-data:/data \
-  -e DOCKER_HOST=tcp://localhost:2375 \
+  -e DOCKER_HOST=tcp://portracker-docker-proxy:2375 \
   mostafawahied/portracker:latest
 ```
+
+### Remote Docker API over TLS
+
+For a single Docker API endpoint protected by mutual TLS, add these fields to the
+portracker service, retaining its data volume and other deployment settings:
+
+```yaml
+environment:
+  - DOCKER_HOST=tcp://docker-api.example:2376
+  - DOCKER_TLS_VERIFY=1
+  - DOCKER_CERT_PATH=/run/docker-certs
+volumes:
+  - ./docker-certs:/run/docker-certs:ro
+```
+
+The mounted directory must contain `ca.pem`, `cert.pem`, and `key.pem`, readable
+by portracker. Use a server certificate valid for the hostname in `DOCKER_HOST`;
+keep the client private key out of source control. The TLS port can be changed
+to match your Docker API proxy.
+
+With TLS verification enabled, a missing certificate directory or unreadable file
+rejects the configuration instead of falling back to unencrypted HTTP.
+This setting selects one Docker endpoint. It does not configure multiple remote
+Docker hosts or collect the remote machine's system-process ports. For Docker
+and system visibility on multiple machines, use [portracker peers](#connecting-another-portracker-instance).
+
+### Unpublished Docker Ports
+
+portracker lists unpublished ports declared in Docker container metadata, such as
+Dockerfile `EXPOSE` or Compose `expose` entries, as internal ports. A host
+`ports` mapping is not required for these entries to appear.
+
+This is metadata discovery, not an active scan of every port inside Docker networks.
+Attaching portracker to additional networks does not discover undeclared listeners,
+and an internal-port entry does not prove that the service is reachable from your
+browser or that a process is listening on it. Do not publish a private service just
+to make its declared internal ports visible.
+
+The default limit is 100 unpublished ports per container. Above that limit, the
+container's internal rows are omitted while published mappings are retained.
+Set `MAX_INTERNAL_PORTS_PER_CONTAINER` to a positive integer to change the limit.
 
 ## Configuration
 
@@ -175,10 +229,12 @@ Configure `portracker` using environment variables.
 | `DATABASE_PATH`\*  | Path inside the container to the SQLite database file. | `/data/portracker.db` |
 | `TRUENAS_API_KEY`  | Optional API key for enhanced TrueNAS data collection. | ` `                   |
 | `ENABLE_AUTH`      | Set to `true` to enable authentication (v1.2.0+).      | `false`               |
-| `SESSION_SECRET`   | Only needed with auth enabled. Prevents logout on container restart. | _random_  |
+| `SESSION_SECRET`   | Signing secret for browser-session cookies. Does not preserve sessions across app restarts. | _random_  |
+| `CORS_ORIGIN`      | Comma-separated browser origins for a separately hosted frontend or a reverse proxy that rewrites `Host`. Same-origin access needs no setting. | _disabled_ |
 | `CACHE_TIMEOUT_MS` | Duration in milliseconds to cache scan results.        | `60000`               |
 | `DISABLE_CACHE`    | Set to `true` to disable all caching.                  | `false`               |
 | `INCLUDE_UDP`      | Set to `true` to include UDP ports in scans.           | `false`               |
+| `MAX_INTERNAL_PORTS_PER_CONTAINER` | Maximum unpublished internal ports listed for one container. Containers above the limit keep published ports but omit internal rows. | `100` |
 | `DEBUG`            | Set to `true` for verbose application logging.         | `false`               |
 
 <sub>\*_Required_</sub>
@@ -226,7 +282,7 @@ portracker includes optional authentication to secure dashboard access:
 1. **Enable Authentication**: Set `ENABLE_AUTH=true` in your environment variables
 2. **First-Time Setup**: On first access, you'll see a setup wizard to create the admin account
 3. **Login**: Use your admin credentials to access the dashboard
-4. **Stay Logged In** (optional): Set `SESSION_SECRET` to avoid being logged out on container restart
+4. **Session Secret** (optional): Set `SESSION_SECRET` to keep the cookie-signing secret stable. Sessions are held in memory, so you must sign in again after an application restart.
 
 **Example with Authentication:**
 
@@ -241,8 +297,72 @@ services:
 
 **Important Notes:**
 - Authentication is **disabled by default** for backward compatibility
-- When enabled, the dashboard requires login but API endpoints for peer communication remain accessible
-- API key authentication for peer-to-peer communication is planned for v1.3.0
+- With authentication disabled, anyone who can reach Portracker has administrator-level UI and API control; keep it on a trusted network or protect it with an authenticated reverse proxy
+- When enabled, dashboard, settings, and integration endpoints require a signed-in session
+- Peer data endpoints accept API key authentication for instance-to-instance communication
+- API key authentication for peer-to-peer communication is available in v1.3.0
+- Reverse proxies should preserve the public `Host` header; otherwise set `CORS_ORIGIN` to the exact public origin, including `https://`
+
+### Connecting Another portracker Instance
+
+Each monitored machine runs its own portracker instance. To view server B from
+server A, add B as a peer on A; you do not need to expose B's Docker API.
+
+1. If **B** has `ENABLE_AUTH=true`, sign in to B and open **API Key** from the
+   account menu. Use your saved key, or select **Generate API Key** if no key exists.
+   Copy a newly generated key immediately; it is shown once. If authentication is
+   disabled on B, skip this step; the API Key menu is hidden in that mode.
+2. On **A**, select **Add Server**, enter a label and B's full HTTP(S) URL,
+   including its port, for example `http://server-b:4999`.
+3. If B has authentication enabled, paste **B's key** into the API key field.
+   Otherwise, leave the field blank. Save the server; A's backend must be able to
+   reach B. To monitor A from B as well, repeat the steps using A's authentication
+   setting and key.
+
+This is a portracker key, not a TrueNAS key or `SESSION_SECRET`. Setting
+`SESSION_SECRET` does not create a peer key.
+Use **Regenerate Key** if B already has a key that you no longer have. Regenerating
+or revoking B's key invalidates the old key on every connected instance.
+Back up each database with its matching encryption key file; see [SECURITY.md](SECURITY.md).
+
+The Add Server URL check runs on A's backend, using the same destination checks
+as peer requests. `CORS_ORIGIN` is not needed on B for this check.
+**Save even if unreachable** skips the form's reachability check, not URL
+validation or B's authentication. Do not disable authentication to work around
+a connection failure.
+
+### Autoxpose Integration (v1.3.0+)
+
+If you run [autoxpose](https://github.com/mostafa-wahied/autoxpose) to manage your public-facing services, portracker can display which ports are publicly exposed alongside their internal addresses.
+
+**Setup:**
+
+1. Open Settings (gear icon in header)
+2. Expand the **autoxpose** section
+3. Enter your autoxpose URL (e.g., `http://autoxpose:3000`)
+4. Click **Connect**
+
+After upgrading to v1.3.11, reconnect an existing autoxpose integration once while signed in. Private LAN and container-DNS addresses remain supported. Loopback, link-local, reserved, credential-bearing, query-bearing, and redirecting destinations are rejected; use the autoxpose service name or LAN address instead of `localhost`.
+
+**What You'll See:**
+
+Once connected, exposed services show a public URL chip or globe badge next to the port:
+
+- **URL Mode**: Full clickable chip showing `🌐 photos.example.com 🔒`
+- **Badge Mode**: Compact globe icon with tooltip
+
+**Display Options:**
+
+- **Display Mode**: Toggle between URL chip or compact badge
+- **URL Style**: Show subdomain only (compact) or full hostname
+
+**SSL Status Indicators:**
+
+| Icon | Color | Status |
+|------|-------|--------|
+| 🔒 | Green | SSL secured |
+| ⚠️ | Amber | SSL pending |
+| ❌ | Red | SSL error |
 
 ## Technical Stack
 
@@ -255,7 +375,8 @@ services:
 Future development is focused on improving the application based on community feedback. Key areas include:
 
 - ~~Adding user authentication~~ ✅ **Added in v1.2.0** (optional authentication with setup wizard)
-- Adding API key authentication for peer-to-peer communication (planned for v1.3.0)
+- ~~Adding API key authentication for peer-to-peer communication~~ ✅ **Added in v1.3.0**
+- ~~autoxpose integration for public URL visibility~~ ✅ **Added in v1.3.0**
 - Expanding the library of platform-specific collectors for other host systems
 - Addressing bugs and incorporating requested changes from the community
 

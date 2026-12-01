@@ -14,6 +14,7 @@ const fs = require("fs");
 const os = require("os");
 const ProcParser = require("../lib/proc-parser");
 const DockerAPIClient = require("../lib/docker-api");
+const { buildInternalPorts } = require("../lib/docker/internal-ports");
 
 class DockerCollector extends BaseCollector {
   /**
@@ -27,6 +28,126 @@ class DockerCollector extends BaseCollector {
     this.name = "Docker Collector";
     this.procParser = new ProcParser();
   this.dockerApi = new DockerAPIClient();
+  }
+
+  _normalizeHostIp(ip) {
+    if (!ip || ip === '' || ip === '::' || ip === '::0' || ip === '0.0.0.0') {
+      return '0.0.0.0';
+    }
+    return ip;
+  }
+
+  _getDockerLogicalKey(entry) {
+    if (!entry || entry.source !== "docker" || !entry.container_id || !entry.host_port) {
+      return null;
+    }
+    const hostPort = parseInt(entry.host_port, 10);
+    if (Number.isNaN(hostPort) || hostPort <= 0) {
+      return null;
+    }
+    const containerId = String(entry.container_id).substring(0, 12);
+    const protocol = entry.protocol || "tcp";
+    return `${containerId}:${hostPort}:${protocol}`;
+  }
+
+  _selectPreferredDockerPortEntry(existingEntry, nextEntry) {
+    if (!existingEntry) return nextEntry;
+    if (!nextEntry) return existingEntry;
+    const score = (entry) => {
+      let value = 0;
+      const normalizedIp = this._normalizeHostIp(entry.host_ip);
+      if (normalizedIp === "0.0.0.0") value += 3;
+      if (normalizedIp === "127.0.0.1") value += 2;
+      if (!entry.internal) value += 1;
+      return value;
+    };
+    return score(nextEntry) > score(existingEntry) ? nextEntry : existingEntry;
+  }
+
+  _collapseDockerLogicalDuplicates(entries) {
+    const passthroughEntries = [];
+    const publishedDockerEntries = new Map();
+    const internalDockerEntries = new Map();
+
+    entries.forEach((rawEntry) => {
+      const entry = this.normalizePortEntry(rawEntry);
+      const logicalKey = this._getDockerLogicalKey(entry);
+      if (!logicalKey) {
+        passthroughEntries.push(entry);
+        return;
+      }
+      if (entry.internal) {
+        internalDockerEntries.set(
+          logicalKey,
+          this._selectPreferredDockerPortEntry(internalDockerEntries.get(logicalKey), entry)
+        );
+        return;
+      }
+      publishedDockerEntries.set(
+        logicalKey,
+        this._selectPreferredDockerPortEntry(publishedDockerEntries.get(logicalKey), entry)
+      );
+    });
+
+    const collapsedEntries = [...passthroughEntries];
+    for (const entry of publishedDockerEntries.values()) {
+      collapsedEntries.push(entry);
+    }
+    for (const [logicalKey, entry] of internalDockerEntries.entries()) {
+      if (!publishedDockerEntries.has(logicalKey)) {
+        collapsedEntries.push(entry);
+      }
+    }
+    return collapsedEntries;
+  }
+
+  _getProcessLogicalKey(entry) {
+    if (!entry || !entry.host_port) {
+      return null;
+    }
+    const hostPort = parseInt(entry.host_port, 10);
+    if (Number.isNaN(hostPort) || hostPort <= 0) {
+      return null;
+    }
+    const protocol = entry.protocol || "tcp";
+    const owner = String(entry.owner || "").trim().toLowerCase();
+    if (!owner || owner === "unknown") {
+      const pid =
+        entry.pid ||
+        (Array.isArray(entry.pids) && entry.pids.length > 0 ? entry.pids[0] : null);
+      if (pid) {
+        return `pid:${pid}:${hostPort}:${protocol}`;
+      }
+      if (entry.source === "system" || (entry.source === "docker" && !entry.container_id)) {
+        return `unknown:${entry.source || "system"}:${hostPort}:${protocol}`;
+      }
+      return null;
+    }
+    return `owner:${owner}:${hostPort}:${protocol}`;
+  }
+
+  _collapseProcessLogicalDuplicates(entries) {
+    const passthroughEntries = [];
+    const processEntries = new Map();
+
+    entries.forEach((rawEntry) => {
+      const entry = this.normalizePortEntry(rawEntry);
+      if (entry.source === "docker" && entry.container_id) {
+        passthroughEntries.push(entry);
+        return;
+      }
+      const logicalKey = this._getProcessLogicalKey(entry);
+      if (!logicalKey) {
+        passthroughEntries.push(entry);
+        return;
+      }
+      processEntries.set(
+        logicalKey,
+        this._selectPreferredDockerPortEntry(processEntries.get(logicalKey), entry)
+      );
+    });
+
+    return [...passthroughEntries, ...processEntries.values()];
   }
 
   async initialize() {
@@ -99,7 +220,6 @@ class DockerCollector extends BaseCollector {
     }
   }
 
-
   /**
    * Get Docker applications (containers)
    * @returns {Promise<Array>} List of applications
@@ -164,11 +284,22 @@ class DockerCollector extends BaseCollector {
 
           const dockerPorts = await this._getDockerContainerPorts();
           dockerPorts.forEach((port) => {
-            const key = `${port.host_ip}:${port.host_port}:${port.protocol}`;
+            const normalizedIp = this._normalizeHostIp(port.host_ip);
+            const key = `${normalizedIp}:${port.host_port}:${port.protocol}`;
             if (!dockerPortsMap.has(key)) {
               if (port.container_id) {
                 port.created = containerCreationTimeMap.get(port.container_id) || null;
               }
+              dockerPortsMap.set(key, port);
+              allPorts.push(port);
+            }
+          });
+
+          const swarmPorts = await this._getSwarmServicePorts();
+          swarmPorts.forEach((port) => {
+            const normalizedIp = this._normalizeHostIp(port.host_ip);
+            const key = `${normalizedIp}:${port.host_port}:${port.protocol}`;
+            if (!dockerPortsMap.has(key)) {
               dockerPortsMap.set(key, port);
               allPorts.push(port);
             }
@@ -184,8 +315,9 @@ class DockerCollector extends BaseCollector {
 
             if (container.internalPorts && container.internalPorts.length > 0) {
               container.internalPorts.forEach((internalPort) => {
-                const publishedKey = `${internalPort.host_ip}:${internalPort.host_port}:${internalPort.protocol}`;
-                const internalKey = `${internalPort.host_ip}:${internalPort.host_port}:${internalPort.protocol}:${container.id}:internal`;
+                const normalizedIp = this._normalizeHostIp(internalPort.host_ip);
+                const publishedKey = `${normalizedIp}:${internalPort.host_port}:${internalPort.protocol}`;
+                const internalKey = `${normalizedIp}:${internalPort.host_port}:${internalPort.protocol}:${container.id}:internal`;
 
                 if (!dockerPortsMap.has(publishedKey) && !dockerPortsMap.has(internalKey)) {
                   internalPort.created = containerCreationTimeMap.get(container.id) || null;
@@ -203,7 +335,8 @@ class DockerCollector extends BaseCollector {
           const systemPorts = await this._getSystemPorts();
 
           for (const port of systemPorts) {
-            const key = `${port.host_ip}:${port.host_port}`;
+            const normalizedIp = this._normalizeHostIp(port.host_ip);
+            const key = `${normalizedIp}:${port.host_port}:${port.protocol || 'tcp'}`;
             if (dockerPortsMap.has(key)) {
               continue;
             }
@@ -218,6 +351,7 @@ class DockerCollector extends BaseCollector {
                     containerName: container.name,
                     containerId: container.id,
                     target: `${container.id.substring(0, 12)}:internal(host-net)`,
+                    composeProject: container.composeProject || null,
                   };
                   port.created = containerCreationTimeMap.get(container.id) || null;
                   break;
@@ -240,6 +374,7 @@ class DockerCollector extends BaseCollector {
                 target: dockerInfo.target,
                 container_id: dockerInfo.containerId,
                 app_id: dockerInfo.containerName,
+                compose_project: dockerInfo.composeProject || null,
               });
 
               if (!dockerPortsMap.has(key)) {
@@ -253,9 +388,11 @@ class DockerCollector extends BaseCollector {
         } catch (systemErr) {
           this.logWarn("Failed to collect and process system ports:", systemErr.message);
         }
-
-        this.logInfo(`Total unique ports collected: ${allPorts.length}`);
-        return allPorts;
+        const collapsedPorts = this._collapseDockerLogicalDuplicates(allPorts);
+        const deduplicatedPorts = this._collapseProcessLogicalDuplicates(collapsedPorts);
+        await require("../lib/docker/compose-attribution").enrichComposeLabels(this.dockerApi, deduplicatedPorts, this.logWarn.bind(this));
+        this.logInfo(`Total unique ports collected: ${deduplicatedPorts.length}`);
+        return deduplicatedPorts;
       } catch (err) {
         this.logError("Critical error in getPorts:", err.message, err.stack);
         return [
@@ -282,7 +419,12 @@ class DockerCollector extends BaseCollector {
       for (const container of containers) {
         const containerName = container.Names;
         const containerId = container.ID;
-        
+
+        // For swarm task containers, use the service name as the owner so host-mode
+        // published ports are attributed and grouped consistently with ingress services.
+        const { composeProject, composeService, effectiveOwner } =
+          this._extractSwarmLabels(container.Labels, containerName);
+
         if (!container.Ports || container.Ports.length === 0) {
           continue;
         }
@@ -290,28 +432,30 @@ class DockerCollector extends BaseCollector {
         const rawPorts = await this.dockerApi.docker.getContainer(container.ID).inspect();
         const portBindings = rawPorts.NetworkSettings.Ports || {};
 
-  for (const [containerPort, hostBindings] of Object.entries(portBindings)) {
+        for (const [containerPort, hostBindings] of Object.entries(portBindings)) {
           if (!hostBindings) continue;
-          
+
           const [port, protocol] = containerPort.split('/');
           const targetPort = parseInt(port, 10);
 
           for (const binding of hostBindings) {
-            const hostIp = binding.HostIp || '0.0.0.0';
+            const hostIp = this._normalizeHostIp(binding.HostIp);
             const hostPort = parseInt(binding.HostPort, 10);
 
-            if (!hostIp || isNaN(hostPort)) continue;
+            if (isNaN(hostPort)) continue;
 
             portEntries.push(
               this.normalizePortEntry({
                 source: "docker",
-                owner: containerName,
+                owner: effectiveOwner,
                 protocol: protocol,
                 host_ip: hostIp,
                 host_port: hostPort,
                 target: `${containerId}:${targetPort}`,
                 container_id: containerId,
-                app_id: containerName,
+                app_id: effectiveOwner,
+                compose_project: composeProject,
+                compose_service: composeService,
                 pids: [],
               })
             );
@@ -344,6 +488,8 @@ class DockerCollector extends BaseCollector {
         const containerId = container.ID;
         const containerName = container.Names;
         const image = container.Image;
+        const composeProject = container.Labels?.['com.docker.compose.project'] || null;
+        const composeService = container.Labels?.['com.docker.compose.service'] || null;
         try {
           const [inspection, pids] = await Promise.all([
             this.dockerApi.inspectContainer(containerId),
@@ -352,28 +498,17 @@ class DockerCollector extends BaseCollector {
 
           const networkMode = inspection.HostConfig?.NetworkMode || '';
           const exposedPorts = inspection.Config?.ExposedPorts || {};
+          const portBindings = inspection.NetworkSettings?.Ports || {};
 
-          const internalPorts = [];
-          if (exposedPorts && typeof exposedPorts === 'object') {
-            Object.keys(exposedPorts).forEach(portDef => {
-              const [port, protocol] = portDef.split('/');
-              const portNum = parseInt(port, 10);
-              if (!isNaN(portNum)) {
-                const internalPort = {
-                  source: "docker",
-                  owner: containerName,
-                  protocol: protocol || "tcp",
-                  host_ip: "0.0.0.0",
-                  host_port: portNum,
-                  target: `${containerId.substring(0, 12)}:${portNum}(internal)`,
-                  container_id: containerId,
-                  app_id: containerName,
-                  internal: true
-                };
-                internalPorts.push(internalPort);
-              }
-            });
-          }
+          const internalPorts = buildInternalPorts({
+            exposedPorts,
+            portBindings,
+            containerId,
+            containerName,
+            composeProject,
+            composeService,
+            logWarn: this.logWarn.bind(this),
+          });
 
           return {
             id: containerId,
@@ -382,7 +517,9 @@ class DockerCollector extends BaseCollector {
             networkMode: networkMode,
             exposedPorts: exposedPorts,
             pids: pids,
-            internalPorts: internalPorts
+            internalPorts: internalPorts,
+            composeProject: composeProject,
+            composeService: composeService
           };
         } catch (inspectErr) {
           this.logWarn(
@@ -445,6 +582,7 @@ class DockerCollector extends BaseCollector {
                 containerName: container.Names,
                 containerId: container.ID,
                 target: `${container.ID}:${port.host_port}`,
+                composeProject: container.Labels?.['com.docker.compose.project'] || null,
               };
             }
           }
@@ -502,11 +640,13 @@ class DockerCollector extends BaseCollector {
           try {
             const inspection = await this.dockerApi.inspectContainer(fullContainerId);
             const containerName = inspection.Name.replace(/^\//, '');
+            const composeProject = inspection.Config?.Labels?.['com.docker.compose.project'] || null;
 
             return {
               containerName: containerName,
               containerId: fullContainerId,
               target: `${fullContainerId.substring(0, 12)}:internal`,
+              composeProject: composeProject,
             };
           } catch (err) {
             this.logWarn(`Could not inspect container ${fullContainerId}:`, err.message);
@@ -536,20 +676,24 @@ class DockerCollector extends BaseCollector {
         const containerName = container.Names;
         const containerId = container.ID;
         const image = container.Image;
+        const composeProject = container.Labels?.['com.docker.compose.project'] || null;
 
         const nameLower = containerName.toLowerCase();
         const imageLower = image.toLowerCase();
         const processLower = processName.toLowerCase();
 
+        // Match portracker's own node process to the portracker container only when the
+        // image itself is a portracker image — not merely because a stack is named
+        // "portracker-*", which would wrongly match unrelated containers.
         if (
-          (nameLower.includes("portracker") ||
-            imageLower.includes("portracker")) &&
+          imageLower.includes("portracker") &&
           (processLower.includes("node") || processLower.includes("portracker"))
         ) {
           return {
             containerName: containerName,
             containerId: containerId,
             target: `${containerId.substring(0, 12)}:${port}`,
+            composeProject: composeProject,
           };
         }
 
@@ -562,6 +706,7 @@ class DockerCollector extends BaseCollector {
             containerName: containerName,
             containerId: containerId,
             target: `${containerId.substring(0, 12)}:${port}`,
+            composeProject: composeProject,
           };
         }
       }
@@ -655,7 +800,7 @@ class DockerCollector extends BaseCollector {
                 }
                 
                 this.logInfo(`Fallback /proc method: ${allPorts.length} ports found (TCP: ${tcpPorts.length}, UDP: ${udpPorts.length})`);
-                return allPorts.map(port => this.normalizePortEntry(port));
+                return allPorts.map(port => this.normalizePortEntry({ source: port.source || 'system', ...port }));
               }
             }
           } catch (procErr) {

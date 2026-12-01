@@ -8,19 +8,19 @@ build/
 misc/
 
 # Ignore specific backend files
-backend/data/*.db
-backend/data/*.json
-backend/data/*.md
+backend/data/*
 
 # Test results and API testing artifacts
 backend/api-tests/
 backend/api-docs/
+test-results/
 
 # Ignore OS specific files and common editor/IDE directories
 .DS_Store
 Thumbs.db
 .idea/
 .vscode/
+.github/context-mode/
 *.suo
 *.ntvs*
 *.njsproj
@@ -59,8 +59,12 @@ validate-*.sh
 # Local-only lint config (personal strict rules, not for production)
 .eslint.local.cjs
 
+# Backup and temp files
+*.bak
+*.tmp
+.tmp
+
 # Docker
-.dockerignore
 docker-compose-*.yml
 docker-compose.*.yml
 *docker-compose.dev.yml
@@ -71,3 +75,4 @@ docker-compose.personal.yml
 .github/instructions
 backend/docker-compose.dev.yml
 backend/Dockerfile.dev
+dev

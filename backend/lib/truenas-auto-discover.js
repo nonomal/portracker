@@ -19,7 +19,7 @@ function debugDiscovery(message, ...args) {
  * @returns {Promise<Object|null>} UI configuration or null if failed
  */
 async function discoverUIConfig(options = {}) {
-  const { appDebugEnabled = false } = options;
+  const { appDebugEnabled = false, signal } = options;
   const socketPaths = [
     "/var/run/middlewared.sock",
     "/run/middlewared.sock",
@@ -27,6 +27,7 @@ async function discoverUIConfig(options = {}) {
   ];
 
   for (const socketPath of socketPaths) {
+    signal?.throwIfAborted();
     if (!fs.existsSync(socketPath)) continue;
 
     try {
@@ -36,7 +37,7 @@ async function discoverUIConfig(options = {}) {
       const result = await callSocketMethod(
         socketPath,
         "system.general.config",
-        { appDebugEnabled }
+        { appDebugEnabled, signal }
       );
 
       if (result) {
@@ -54,6 +55,7 @@ async function discoverUIConfig(options = {}) {
         return config;
       }
     } catch (err) {
+      signal?.throwIfAborted();
       if (appDebugEnabled) {
         debugDiscovery(`Failed to discover via ${socketPath}: ${err.message}`);
       }
@@ -66,7 +68,7 @@ async function discoverUIConfig(options = {}) {
         const result = await callSocketMethod(
           socketPath,
           "system.general.config",
-          { appDebugEnabled }
+          { appDebugEnabled, signal }
         );
         if (result) {
           const config = {
@@ -85,6 +87,7 @@ async function discoverUIConfig(options = {}) {
           return config;
         }
       } catch (err2) {
+        signal?.throwIfAborted();
         if (appDebugEnabled) {
           debugDiscovery(
             `Alternative method call also failed for ${socketPath}: ${err2.message}`
@@ -109,7 +112,7 @@ async function discoverUIConfig(options = {}) {
  * @returns {Promise<any>}
  */
 function callSocketMethod(socketPath, method, options = {}) {
-  const { appDebugEnabled = false } = options;
+  const { appDebugEnabled = false, signal } = options;
   return new Promise((resolve, reject) => {
     const http = require("http");
 
@@ -119,6 +122,7 @@ function callSocketMethod(socketPath, method, options = {}) {
     const req = http.request(
       {
         socketPath: socketPath,
+        signal,
         path: "/_middleware",
         method: "POST",
         headers: {
@@ -246,10 +250,28 @@ function generateWebSocketURLs(uiConfig = null, options = {}) {
 
   const explicitBase = process.env.TRUENAS_WS_BASE;
   if (explicitBase) {
-    const wsBase = explicitBase.replace(/^http/, "ws");
-    urls.push(`${wsBase}/websocket`);
+    const normalizedBase = explicitBase.replace(/\/+$/, "");
+    let wsBase = normalizedBase.replace(/^http/i, "ws");
+    if (requireSecure && /^ws:\/\//i.test(wsBase)) {
+      wsBase = wsBase.replace(/^ws:\/\//i, "wss://");
+      if (appDebugEnabled) {
+        debugDiscovery(
+          `TRUENAS_WS_BASE uses insecure scheme; upgrading to secure WebSocket base: ${wsBase}`
+        );
+      }
+    }
+
+    const explicitWsUrl = `${wsBase}/websocket`;
+    if (!requireSecure || /^wss:\/\//i.test(explicitWsUrl)) {
+      urls.push(explicitWsUrl);
+    } else if (appDebugEnabled) {
+      debugDiscovery(
+        `Ignoring insecure explicit WebSocket URL in secure mode: ${explicitWsUrl}`
+      );
+    }
+
     if (appDebugEnabled) {
-      debugDiscovery(`Added explicit WebSocket URL: ${wsBase}/websocket`);
+      debugDiscovery(`Added explicit WebSocket URL: ${explicitWsUrl}`);
     }
     if (urls.length > 0) {
       return urls;
@@ -276,15 +298,6 @@ function generateWebSocketURLs(uiConfig = null, options = {}) {
           }
         }
       }
-      for (const host of hostAddresses) {
-        if (uiConfig.httpPort) {
-          const url = `ws://${host}:${uiConfig.httpPort}/websocket`;
-          urls.push(url);
-          if (appDebugEnabled) {
-            debugDiscovery(`Added discovered HTTP WebSocket (fallback): ${url}`);
-          }
-        }
-      }
     } else {
       for (const host of hostAddresses) {
         if (uiConfig.httpsEnabled && uiConfig.httpsPort) {
@@ -306,16 +319,23 @@ function generateWebSocketURLs(uiConfig = null, options = {}) {
     }
   }
 
-  if (!uiConfig) {
+  const shouldUseFallbackPorts =
+    !uiConfig || (requireSecure && urls.length === 0);
+
+  if (shouldUseFallbackPorts) {
     if (appDebugEnabled) {
-      debugDiscovery("No UI config discovered, using generic fallback ports");
+      if (!uiConfig) {
+        debugDiscovery("No UI config discovered, using generic fallback ports");
+      } else {
+        debugDiscovery(
+          "No secure WebSocket URL discovered from UI config, using secure fallback ports"
+        );
+      }
     }
     
     const commonPorts = requireSecure ? [
       { port: 443, protocol: "wss" },
       { port: 8443, protocol: "wss" },
-      { port: 80, protocol: "ws" },
-      { port: 8080, protocol: "ws" },
     ] : [
       { port: 443, protocol: "wss" },
       { port: 80, protocol: "ws" },

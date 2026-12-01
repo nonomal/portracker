@@ -1,5 +1,5 @@
 # Frontend Build Stage
-FROM node:20-bookworm-slim AS frontend-build
+FROM node:22.23.4-bookworm-slim AS frontend-build
 WORKDIR /app/frontend
 
 # Copy package files
@@ -9,13 +9,14 @@ COPY frontend/package*.json ./
 RUN npm ci --include=dev && npm cache clean --force && rm -rf ~/.npm
 
 # Copy source and build
+COPY package.json /app/package.json
 COPY frontend/ ./
 
 # Build the frontend
 RUN npm run build
 
 # Backend Build Stage
-FROM node:20-bookworm-slim AS backend-build
+FROM node:22.23.4-bookworm-slim AS backend-build
 WORKDIR /app/backend
 
 # Install build dependencies for native modules
@@ -26,7 +27,6 @@ RUN apt-get clean && \
     python3 \
     make \
     g++ \
-    libsqlite3-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy package files
@@ -38,8 +38,10 @@ RUN npm ci --omit=dev
 # Copy backend source
 COPY backend/ ./
 
+RUN node -e "const Database = require('better-sqlite3'); const database = new Database(':memory:'); database.exec('CREATE TABLE native_check (value INTEGER)'); database.close();"
+
 # Final Runtime Stage
-FROM node:20-slim AS production
+FROM node:22.23.4-slim AS production
 
 # Install only runtime dependencies
 RUN apt-get clean && \
@@ -52,7 +54,6 @@ RUN apt-get clean && \
     docker.io \
     netcat-openbsd \
     wget \
-    sqlite3 \
     procps \
     util-linux \
     && rm -rf /var/lib/apt/lists/*

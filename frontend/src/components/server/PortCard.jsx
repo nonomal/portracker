@@ -10,6 +10,8 @@ import { PortStatusIndicator } from "./PortStatusIndicator";
 import { PortActions } from "./PortActions";
 import { ActionButton } from "./ActionButton";
 import { InternalPortDetails } from "./InternalPortDetails";
+import ServiceIcon from "@/components/ui/ServiceIcon";
+import { GlobeIconBadge, ExternalUrlChip } from "@/components/autoxpose";
 import {
   formatCreatedDate,
   formatCreatedTooltip,
@@ -50,12 +52,17 @@ function PortCardComponent({
   onRename,
   serverId,
   serverUrl,
+  hostOverride,
   forceOpenDetails,
   notifyOpenDetails,
   notifyCloseDetails,
   selectionMode = false,
   isSelected = false,
   onToggleSelection,
+  showIcons = false,
+  autoxposeData,
+  autoxposeDisplayMode = "url",
+  autoxposeUrlStyle = "compact",
 }) {
   const [protocol, setProtocol] = useState("http");
   const [showDetails, setShowDetails] = useState(false);
@@ -65,9 +72,11 @@ function PortCardComponent({
   const shouldHighlight = !!searchTerm;
 
   let hostForUi;
-  if (port.host_ip === "0.0.0.0" || port.host_ip === "127.0.0.1") {
+  if (port.host_ip === "127.0.0.1") {
+    hostForUi = "127.0.0.1";
+  } else if (port.host_ip === "0.0.0.0") {
     if (serverId === "local") {
-      hostForUi = window.location.hostname;
+      hostForUi = hostOverride || window.location.hostname;
     } else if (serverUrl) {
       try {
         hostForUi = new URL(serverUrl).hostname;
@@ -85,6 +94,7 @@ function PortCardComponent({
   return (
     <li
       tabIndex="0"
+      data-port-row={String(port.host_port)}
       className={`flex items-center justify-between p-4 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors group focus:outline-none focus:bg-slate-50 dark:focus:bg-slate-800/50 ${
         isSelected ? 'bg-blue-50 dark:bg-blue-900/20 border-l-4 border-blue-500' : ''
       }`}
@@ -190,8 +200,9 @@ function PortCardComponent({
                           setShowDetails(true);
                           if (notifyOpenDetails && port.container_id) notifyOpenDetails(port.container_id);
                         }}
-                        className="inline-flex items-center w-fit whitespace-nowrap cursor-pointer rounded-md px-1.5 py-0.5 transition-colors hover:bg-slate-100/70 dark:hover:bg-slate-800/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/40"
+                        className="inline-flex items-center gap-1.5 w-fit whitespace-nowrap cursor-pointer rounded-md px-1.5 py-0.5 transition-colors hover:bg-slate-100/70 dark:hover:bg-slate-800/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/40"
                       >
+                        {showIcons && <ServiceIcon name={getDisplayServiceName(port)} size={16} />}
                         {shouldHighlight
                           ? renderHighlightedText(
                               highlightText(getDisplayServiceName(port), searchTerm)
@@ -203,7 +214,8 @@ function PortCardComponent({
                   </Tooltip>
                 </TooltipProvider>
               ) : (
-                <span className="truncate inline-flex items-center">
+                <span className="truncate inline-flex items-center gap-1.5">
+                  {showIcons && <ServiceIcon name={getDisplayServiceName(port)} size={16} />}
                   {shouldHighlight
                     ? renderHighlightedText(
                         highlightText(getDisplayServiceName(port), searchTerm)
@@ -211,7 +223,7 @@ function PortCardComponent({
                     : getDisplayServiceName(port)}
                 </span>
               )}
-              <div className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity">
+              <div className="opacity-40 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity">
                 <ActionButton
                   type="rename"
                   itemKey={itemKey}
@@ -279,15 +291,33 @@ function PortCardComponent({
         </div>
       </div>
 
-      <div className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 group-active:opacity-100 [@media(hover:none)]:group-active:opacity-100 [@media(hover:none)]:opacity-0 transition-opacity">
-        <PortActions
-          port={port}
-          itemKey={itemKey}
-          actionFeedback={actionFeedback}
-          onCopy={() => onCopy(port, protocol)}
-          onEdit={() => onEdit(serverId, port)}
-          onHide={() => onToggleIgnore(serverId, port)}
-        />
+      <div className="flex items-center gap-2">
+        <div className="opacity-40 group-hover:opacity-100 group-focus-within:opacity-100 group-active:opacity-100 [@media(hover:none)]:group-active:opacity-100 [@media(hover:none)]:opacity-40 transition-opacity">
+          <PortActions
+            port={port}
+            itemKey={itemKey}
+            actionFeedback={actionFeedback}
+            onCopy={() => onCopy(port, protocol)}
+            onEdit={() => onEdit(serverId, port)}
+            onHide={() => onToggleIgnore(serverId, port)}
+          />
+        </div>
+        {autoxposeData && (
+          autoxposeDisplayMode === "url" ? (
+            <ExternalUrlChip
+              url={autoxposeData.url}
+              hostname={autoxposeData.hostname}
+              sslStatus={autoxposeData.sslStatus}
+              compact={autoxposeUrlStyle === "compact"}
+            />
+          ) : (
+            <GlobeIconBadge
+              url={autoxposeData.url}
+              hostname={autoxposeData.hostname}
+              sslStatus={autoxposeData.sslStatus}
+            />
+          )
+        )}
       </div>
   <InternalPortDetails
     open={forceOpenDetails || showDetails}

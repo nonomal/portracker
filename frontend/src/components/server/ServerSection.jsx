@@ -18,15 +18,19 @@ import {
   RefreshCw,
   Copy,
   Check,
+  Layers,
+  Eye,
+  EyeOff,
 } from "lucide-react";
 import { PortCard } from "./PortCard";
 import { PortGridItem } from "./PortGridItem";
 import { PortTable } from "./PortTable";
+import { ServiceCard } from "./ServiceCard";
 import { HiddenPortsDrawer } from "./HiddenPortsDrawer";
 import { SystemInfoCard } from "./SystemInfoCard";
 import Logger from "../../lib/logger";
 import { VMsCard } from "./VMsCard";
-import { generatePortKey } from "../../lib/utils/portUtils";
+import { generatePortKey, getAutoxposeData } from "../../lib/utils/portUtils";
 import {
   Accordion,
   AccordionContent,
@@ -49,12 +53,8 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { collectKnownComposeProjects, inferComposeProjectFor } from "./compose-attribution";
 
-/**
- * Renders a comprehensive server overview section, including system information, virtual machines, and port management with sorting, filtering, and multiple layout options.
- *
- * Displays server status, host details, and provides interactive controls for sorting and viewing ports in list, grid, card, or table formats. Allows toggling between expanded and collapsed views, managing hidden ports, and switching layouts for system info and VMs. Handles user actions such as copying, editing notes, and toggling port visibility.
- */
 function ServerSectionComponent({
   server,
   ok,
@@ -67,12 +67,17 @@ function ServerSectionComponent({
   onRename,
   onCopy,
   serverUrl,
+  hostOverride,
   platformName,
   systemInfo,
   vms,
   enhancedFeaturesEnabled,
   portLayout,
   onPortLayoutChange,
+  groupingMode = "ports",
+  onGroupingModeChange,
+  showIcons = true,
+  onShowIconsChange,
   isExpanded,
   onToggleExpanded,
   openAccordionItems,
@@ -89,6 +94,9 @@ function ServerSectionComponent({
   onSelectAllPorts,
   portSuggestion,
   onGeneratePort,
+  autoxposeDisplayMode,
+  autoxposeUrlStyle,
+  autoxposePorts,
 }) {
   const logger = useMemo(() => new Logger('ServerSection'), []);
   const { copiedKey, copy } = useClipboard();
@@ -148,20 +156,6 @@ function ServerSectionComponent({
     const published = list.length - internal;
     return { internal, published, total: list.length };
   }, [data]);
-
-  const portMood = useMemo(() => {
-    const count = visiblePorts.length;
-    if (count === 0) {
-      return "It's empty in here.";
-    }
-    if (count < 10) {
-      return `Feels lonely with ${count} service${count === 1 ? "" : "s"}.`;
-    }
-    if (count > 99) {
-      return `Hoarder alert: Wow.. ${count} services.`;
-    }
-    return null;
-  }, [visiblePorts.length]);
 
   useEffect(() => {
     const validKeys = ["default", "host_port", "owner", "created"];
@@ -226,6 +220,76 @@ function ServerSectionComponent({
     return sortablePorts;
   }, [visiblePorts, sortConfig]);
 
+  const groupedServices = useMemo(() => {
+    if (groupingMode !== "services") return [];
+    
+    const serviceMap = new Map();
+    const knownComposeProjects = collectKnownComposeProjects(sortedPorts);
+    const inferComposeProject = (port) => inferComposeProjectFor(port, knownComposeProjects);
+    
+    sortedPorts.forEach((port) => {
+      let serviceKey;
+      let serviceName;
+      
+      if (port.source === "docker") {
+        const composeProject = inferComposeProject(port);
+        if (composeProject) {
+          serviceKey = `docker:${composeProject}`;
+          serviceName = composeProject;
+        } else {
+          serviceKey = `docker:${port.container_id || port.owner}`;
+          serviceName = port.customServiceName || port.owner || "Unknown Container";
+        }
+      } else {
+        serviceKey = `system:${port.owner || 'unknown'}`;
+        serviceName = port.owner || "Unknown Process";
+      }
+      
+      if (!serviceMap.has(serviceKey)) {
+        serviceMap.set(serviceKey, {
+          key: serviceKey,
+          name: serviceName,
+          isDocker: port.source === "docker",
+          ports: [],
+        });
+      }
+      
+      serviceMap.get(serviceKey).ports.push(port);
+    });
+    
+    const services = Array.from(serviceMap.values());
+    services.sort((a, b) => a.name.localeCompare(b.name));
+    
+    return services;
+  }, [sortedPorts, groupingMode]);
+
+  const portMood = useMemo(() => {
+    if (groupingMode === "services") {
+      const count = groupedServices.length;
+      if (count === 0) {
+        return "It's empty in here.";
+      }
+      if (count < 5) {
+        return `Feels lonely with ${count} service${count === 1 ? "" : "s"}.`;
+      }
+      if (count > 30) {
+        return `Hoarder alert: Wow.. ${count} services.`;
+      }
+      return null;
+    }
+    const count = visiblePorts.length;
+    if (count === 0) {
+      return "It's empty in here.";
+    }
+    if (count < 10) {
+      return `Feels lonely with ${count} port${count === 1 ? "" : "s"}.`;
+    }
+    if (count > 99) {
+      return `Hoarder alert: Wow.. ${count} ports.`;
+    }
+    return null;
+  }, [visiblePorts.length, groupingMode, groupedServices.length]);
+
   useEffect(() => {
     try {
       localStorage.setItem("portSortConfig", JSON.stringify(sortConfig));
@@ -250,6 +314,9 @@ function ServerSectionComponent({
   const portsToDisplay =
     isExpanded || portLayout === "grid" ? sortedPorts : sortedPorts.slice(0, 8);
 
+  const servicesToDisplay =
+    isExpanded || portLayout === "grid" ? groupedServices : groupedServices.slice(0, 8);
+
   const hasSystemInfo = systemInfo && Object.keys(systemInfo).length > 0;
   const hasVMs = vms && vms.length > 0;
   const isTrueNAS = platformName?.toLowerCase().includes("truenas");
@@ -257,7 +324,7 @@ function ServerSectionComponent({
 
   const getHostDisplay = () => {
     if (!serverUrl) {
-      return window.location.host || "localhost";
+      return hostOverride || window.location.host || "localhost";
     }
     
     try {
@@ -419,20 +486,77 @@ function ServerSectionComponent({
                   <TooltipContent side="bottom">
                     {portMood
                       ? portMood
-                      : `Published: ${counts.published}, Internal: ${counts.internal}${showInternal ? " (showing internal)" : " (hiding internal)"}`}
+                      : groupingMode === "services"
+                        ? `${groupedServices.length} services (${visiblePorts.length} ports)`
+                        : `Published: ${counts.published}, Internal: ${counts.internal}${showInternal ? " (showing internal)" : " (hiding internal)"}`}
                   </TooltipContent>
                 </Tooltip>
               </TooltipProvider>
-              Ports
+              <div className="flex items-center bg-slate-100 dark:bg-slate-800 rounded-md p-0.5 mr-2">
+                <TooltipProvider>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <button
+                        onClick={() => onGroupingModeChange("services")}
+                        className={`p-1.5 rounded transition-colors ${
+                          groupingMode === "services"
+                            ? "bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-sm"
+                            : "text-slate-400 dark:text-slate-500 hover:text-slate-600 dark:hover:text-slate-300"
+                        }`}
+                      >
+                        <Layers className="h-4 w-4" />
+                      </button>
+                    </TooltipTrigger>
+                    <TooltipContent>View by Services</TooltipContent>
+                  </Tooltip>
+                </TooltipProvider>
+                <TooltipProvider>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <button
+                        onClick={() => onGroupingModeChange("ports")}
+                        className={`p-1.5 rounded transition-colors ${
+                          groupingMode === "ports"
+                            ? "bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-sm"
+                            : "text-slate-400 dark:text-slate-500 hover:text-slate-600 dark:hover:text-slate-300"
+                        }`}
+                      >
+                        <List className="h-4 w-4" />
+                      </button>
+                    </TooltipTrigger>
+                    <TooltipContent>View by Ports</TooltipContent>
+                  </Tooltip>
+                </TooltipProvider>
+              </div>
+              <TooltipProvider>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      onClick={() => onShowIconsChange(!showIcons)}
+                      className={`p-1.5 rounded transition-colors ml-1 ${
+                        showIcons
+                          ? "text-slate-600 dark:text-slate-300 hover:text-slate-800 dark:hover:text-slate-100"
+                          : "text-slate-400 dark:text-slate-500 hover:text-slate-600 dark:hover:text-slate-300"
+                      }`}
+                    >
+                      {showIcons ? <Eye className="h-4 w-4" /> : <EyeOff className="h-4 w-4" />}
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent>{showIcons ? "Hide Icons" : "Show Icons"}</TooltipContent>
+                </Tooltip>
+              </TooltipProvider>
+              {groupingMode === "ports" ? "Ports" : "Services"}
               <TooltipProvider>
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <span className="ml-2 text-sm font-normal text-slate-500 dark:text-slate-400 cursor-default">
-                      ({visiblePorts.length})
+                      ({groupingMode === "services" ? groupedServices.length : visiblePorts.length})
                     </span>
                   </TooltipTrigger>
                   <TooltipContent>
-                    {`Published: ${counts.published}, Internal: ${counts.internal}${showInternal ? " (showing internal)" : " (hiding internal)"}`}
+                    {groupingMode === "services"
+                      ? `${groupedServices.length} services (${visiblePorts.length} ports total)`
+                      : `Published: ${counts.published}, Internal: ${counts.internal}${showInternal ? " (showing internal)" : " (hiding internal)"}`}
                   </TooltipContent>
                 </Tooltip>
               </TooltipProvider>
@@ -691,7 +815,7 @@ function ServerSectionComponent({
                 </Tooltip>
               </TooltipProvider>
 
-              {sortedPorts.length > 8 && portLayout !== "grid" && (
+              {((groupingMode === "services" ? groupedServices.length : sortedPorts.length) > 8) && portLayout !== "grid" && (
                 <button
                   onClick={onToggleExpanded}
                   className="inline-flex items-center px-2 sm:px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors"
@@ -704,7 +828,7 @@ function ServerSectionComponent({
                   <span className="hidden sm:inline">
                     {isExpanded
                       ? "Show Less"
-                      : `Show All (${sortedPorts.length})`}
+                      : `Show All (${groupingMode === "services" ? groupedServices.length : sortedPorts.length})`}
                   </span>
                   <span className="sm:hidden">
                     {isExpanded ? "Less" : "All"}
@@ -717,11 +841,154 @@ function ServerSectionComponent({
 
         {ok && visiblePorts.length > 0 && (
           <div className={selectionMode ? "pb-20" : ""}>
+            {groupingMode === "services" && portLayout === "list" && (
+              <div className="space-y-3 p-4">
+                {servicesToDisplay.map((service) => (
+                  <ServiceCard
+                    key={service.key}
+                    serviceName={service.name}
+                    ports={service.ports}
+                    serverId={id}
+                    serverUrl={serverUrl}
+                    hostOverride={hostOverride}
+                    searchTerm={searchTerm}
+                    actionFeedback={actionFeedback}
+                    onCopy={onCopy}
+                    onNote={onNote}
+                    onToggleIgnore={onToggleIgnore}
+                    onRename={onRename}
+                    onOpenContainerDetails={onOpenContainerDetails}
+                    onCloseContainerDetails={onCloseContainerDetails}
+                    selectionMode={selectionMode}
+                    selectedPorts={selectedPorts}
+                    onToggleSelection={onToggleSelection}
+                    generatePortKey={generatePortKey}
+                    isDocker={service.isDocker}
+                    deepLinkContainerId={deepLinkContainerId}
+                    showIcons={showIcons}
+                    autoxposeDisplayMode={autoxposeDisplayMode}
+                    autoxposeUrlStyle={autoxposeUrlStyle}
+                    autoxposePorts={autoxposePorts}
+                  />
+                ))}
+              </div>
+            )}
+            {groupingMode === "services" && portLayout === "grid" && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4 p-4">
+                {servicesToDisplay.map((service) => (
+                  <ServiceCard
+                    key={service.key}
+                    serviceName={service.name}
+                    ports={service.ports}
+                    serverId={id}
+                    serverUrl={serverUrl}
+                    hostOverride={hostOverride}
+                    searchTerm={searchTerm}
+                    actionFeedback={actionFeedback}
+                    onCopy={onCopy}
+                    onNote={onNote}
+                    onToggleIgnore={onToggleIgnore}
+                    onRename={onRename}
+                    onOpenContainerDetails={onOpenContainerDetails}
+                    onCloseContainerDetails={onCloseContainerDetails}
+                    selectionMode={selectionMode}
+                    selectedPorts={selectedPorts}
+                    onToggleSelection={onToggleSelection}
+                    generatePortKey={generatePortKey}
+                    isDocker={service.isDocker}
+                    compact={true}
+                    deepLinkContainerId={deepLinkContainerId}
+                    showIcons={showIcons}
+                    autoxposeDisplayMode={autoxposeDisplayMode}
+                    autoxposeUrlStyle={autoxposeUrlStyle}
+                    autoxposePorts={autoxposePorts}
+                  />
+                ))}
+              </div>
+            )}
+            {groupingMode === "services" && portLayout === "table" && (
+              <div className="overflow-x-auto">
+                <table className="min-w-full">
+                  <thead className="bg-slate-50 dark:bg-slate-800/50">
+                    <tr>
+                      {selectionMode && (
+                        <th
+                          scope="col"
+                          className="px-4 py-3 text-center text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wider"
+                        >
+                        </th>
+                      )}
+                      <th
+                        scope="col"
+                        className="px-4 py-3 text-left text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wider"
+                      >
+                        Service
+                      </th>
+                      <th
+                        scope="col"
+                        className="px-4 py-3 text-left text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wider"
+                      >
+                        Ports
+                      </th>
+                      <th
+                        scope="col"
+                        className="px-4 py-3 text-left text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wider"
+                      >
+                        Source
+                      </th>
+                      <th
+                        scope="col"
+                        className="px-4 py-3 text-left text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wider"
+                      >
+                        Created
+                      </th>
+                      <th
+                        scope="col"
+                        className="px-4 py-3 text-center text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wider"
+                      >
+                        Count
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800 bg-white dark:bg-slate-900">
+                    {servicesToDisplay.map((service) => (
+                      <ServiceCard
+                        key={service.key}
+                        serviceName={service.name}
+                        ports={service.ports}
+                        serverId={id}
+                        serverUrl={serverUrl}
+                        hostOverride={hostOverride}
+                        searchTerm={searchTerm}
+                        actionFeedback={actionFeedback}
+                        onCopy={onCopy}
+                        onNote={onNote}
+                        onToggleIgnore={onToggleIgnore}
+                        onRename={onRename}
+                        onOpenContainerDetails={onOpenContainerDetails}
+                        onCloseContainerDetails={onCloseContainerDetails}
+                        selectionMode={selectionMode}
+                        selectedPorts={selectedPorts}
+                        onToggleSelection={onToggleSelection}
+                        generatePortKey={generatePortKey}
+                        isDocker={service.isDocker}
+                        tableMode={true}
+                        deepLinkContainerId={deepLinkContainerId}
+                        showIcons={showIcons}
+                        autoxposeDisplayMode={autoxposeDisplayMode}
+                        autoxposeUrlStyle={autoxposeUrlStyle}
+                        autoxposePorts={autoxposePorts}
+                      />
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            {groupingMode !== "services" && (
+            <>
             {portLayout === "list" && (
               <>
-                {/**
-                 * Select all header for non-table views
-                 */}
+                {}
                 {selectionMode && (
                   <div className="flex items-center justify-between p-3 bg-slate-50 dark:bg-slate-800/50 border-b border-slate-200 dark:border-slate-700">
                     <div className="flex items-center space-x-3">
@@ -777,12 +1044,17 @@ function ServerSectionComponent({
                     onRename={onRename}
                     serverId={id}
                     serverUrl={serverUrl}
+                    hostOverride={hostOverride}
                     forceOpenDetails={deepLinkContainerId && port.container_id === deepLinkContainerId}
                     notifyOpenDetails={(cid) => onOpenContainerDetails && onOpenContainerDetails(cid)}
                     notifyCloseDetails={() => onCloseContainerDetails && onCloseContainerDetails()}
                     selectionMode={selectionMode}
                     isSelected={selectedPorts?.has(generatePortKey(id, port))}
                     onToggleSelection={onToggleSelection}
+                    showIcons={showIcons}
+                    autoxposeData={getAutoxposeData(autoxposePorts, port)}
+                    autoxposeDisplayMode={autoxposeDisplayMode}
+                    autoxposeUrlStyle={autoxposeUrlStyle}
                   />)
                 )}
                 </ul>
@@ -791,9 +1063,7 @@ function ServerSectionComponent({
 
             {portLayout === "grid" && (
               <>
-                {/**
-                 * Select all header for grid view
-                 */}
+                {}
                 {selectionMode && (
                   <div className="flex items-center justify-between p-3 bg-slate-50 dark:bg-slate-800/50 border-b border-slate-200 dark:border-slate-700 mb-4">
                     <div className="flex items-center space-x-3">
@@ -848,12 +1118,17 @@ function ServerSectionComponent({
                     onRename={onRename}
                     serverId={id}
                     serverUrl={serverUrl}
+                    hostOverride={hostOverride}
                     forceOpenDetails={deepLinkContainerId && port.container_id === deepLinkContainerId}
                     notifyOpenDetails={(cid) => onOpenContainerDetails && onOpenContainerDetails(cid)}
                     notifyCloseDetails={() => onCloseContainerDetails && onCloseContainerDetails()}
                     selectionMode={selectionMode}
                     isSelected={selectedPorts?.has(generatePortKey(id, port))}
                     onToggleSelection={onToggleSelection}
+                    showIcons={showIcons}
+                    autoxposeData={getAutoxposeData(autoxposePorts, port)}
+                    autoxposeDisplayMode={autoxposeDisplayMode}
+                    autoxposeUrlStyle={autoxposeUrlStyle}
                   />
                 ))}
                 </div>
@@ -864,6 +1139,7 @@ function ServerSectionComponent({
                 ports={portsToDisplay}
                 serverId={id}
                 serverUrl={serverUrl}
+                hostOverride={hostOverride}
                 searchTerm={searchTerm}
                 actionFeedback={actionFeedback}
                 onCopy={onCopy}
@@ -887,10 +1163,14 @@ function ServerSectionComponent({
                 selectedPorts={selectedPorts}
                 onToggleSelection={onToggleSelection}
                 onSelectAllPorts={onSelectAllPorts}
+                showIcons={showIcons}
+                autoxposeDisplayMode={autoxposeDisplayMode}
+                autoxposeUrlStyle={autoxposeUrlStyle}
+                autoxposePorts={autoxposePorts}
               />
             )}
 
-            {!isExpanded && sortedPorts.length > 8 && portLayout !== "grid" && (
+            {!isExpanded && sortedPorts.length > 8 && portLayout !== "grid" && groupingMode !== "services" && (
               <div className="p-4 text-center border-t border-slate-100 dark:border-slate-800">
                 <button
                   onClick={onToggleExpanded}
@@ -900,12 +1180,25 @@ function ServerSectionComponent({
                 </button>
               </div>
             )}
+            </>
+            )}
+
+            {!isExpanded && groupedServices.length > 8 && portLayout !== "grid" && groupingMode === "services" && (
+              <div className="p-4 text-center border-t border-slate-100 dark:border-slate-800">
+                <button
+                  onClick={onToggleExpanded}
+                  className="text-blue-600 hover:text-blue-800 dark:text-blue-400 dark:hover:text-blue-300 text-sm font-medium"
+                >
+                  + {groupedServices.length - 8} more services
+                </button>
+              </div>
+            )}
           </div>
         )}
 
         {ok && visiblePorts.length === 0 && (
           <div className="p-6 text-center text-slate-500 dark:text-slate-400">
-            No ports detected or all ports are hidden.
+            {groupingMode === "services" ? "No services detected or all ports are hidden." : "No ports detected or all ports are hidden."}
           </div>
         )}
 
